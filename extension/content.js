@@ -117,6 +117,15 @@
     return url;
   }
 
+  function base64ToBytes(b64) {
+    const binary = atob(b64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return bytes;
+  }
+
   function triggerSafeDownload(bytes, filename) {
     const url = makeTrackedBlobUrl(bytes, 'application/octet-stream');
     const a = document.createElement('a');
@@ -189,11 +198,19 @@
       .sendMessage({ type: 'decrypt-attachment', guildId: activeGuildId, url })
       .then((res) => {
         if (!wrap.isConnected) return;
-        if (!res || !res.ok || !res.bytes) {
-          statusLine.textContent = `Failed to decrypt ${attMeta.n}`;
+        if (!res || !res.ok || (!res.b64 && !res.bytes)) {
+          if (res?.error === 'missing-cdn-permission') {
+            statusLine.textContent = `Click Signal Bridge icon → Grant Attachment Access to view ${attMeta.n}`;
+          } else {
+            statusLine.textContent = `Failed to decrypt ${attMeta.n} (${res?.error || 'unknown'})`;
+          }
           return;
         }
-        const bytes = res.bytes instanceof Uint8Array ? res.bytes : new Uint8Array(res.bytes);
+        const bytes = typeof res.b64 === 'string'
+          ? base64ToBytes(res.b64)
+          : res.bytes instanceof Uint8Array
+            ? res.bytes
+            : new Uint8Array(res.bytes);
         const mime = String(attMeta.m || '').toLowerCase().split(';')[0].trim();
 
         statusLine.remove();

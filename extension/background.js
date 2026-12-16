@@ -54,6 +54,31 @@ function bytesToBase64Url(bytes) {
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
+function bytesToBase64(bytes) {
+  const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < arr.length; i += chunkSize) {
+    binary += String.fromCharCode.apply(null, arr.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+async function hasCdnPermissions() {
+  try {
+    if (browser?.permissions?.contains) {
+      return Boolean(
+        await browser.permissions.contains({
+          origins: ['https://cdn.discordapp.com/*', 'https://media.discordapp.net/*'],
+        })
+      );
+    }
+  } catch {
+    return true;
+  }
+  return true;
+}
+
 async function importAesKey(keyB64) {
   if (!keyB64 || !KEY_B64_REGEX.test(keyB64)) {
     return null;
@@ -513,6 +538,7 @@ if (typeof browser !== 'undefined' && browser.runtime && browser.runtime.onMessa
           guildId: config.guildId,
           enabled: config.enabled,
           configured: Boolean(config.guildId && cryptoKey),
+          hasCdnPermission: await hasCdnPermissions(),
         };
       }
 
@@ -581,10 +607,19 @@ if (typeof browser !== 'undefined' && browser.runtime && browser.runtime.onMessa
         if (!isAllowedAttachmentUrl(message.url)) {
           return { ok: false, error: 'invalid-attachment-url' };
         }
+        if (!(await hasCdnPermissions())) {
+          return { ok: false, error: 'missing-cdn-permission' };
+        }
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), ATTACHMENT_TIMEOUT_MS);
+        let response;
         try {
-          const response = await fetch(message.url, { signal: controller.signal });
+          response = await fetch(message.url, { credentials: 'omit', signal: controller.signal });
+        } catch (err) {
+          clearTimeout(timeout);
+          return { ok: false, error: `fetch-failed: ${err?.message || 'network'}`.slice(0, 120) };
+        }
+        try {
           if (!response.ok) {
             return { ok: false, error: `HTTP ${response.status}` };
           }
@@ -597,9 +632,9 @@ if (typeof browser !== 'undefined' && browser.runtime && browser.runtime.onMessa
             return { ok: false, error: 'attachment-too-large' };
           }
           const bytes = await decryptAttachmentBytes(packed, config.guildId, cryptoKey);
-          return { ok: true, bytes };
-        } catch {
-          return { ok: false, error: 'decrypt-attachment-failed' };
+          return { ok: true, b64: bytesToBase64(bytes) };
+        } catch (err) {
+          return { ok: false, error: `decrypt-failed: ${err?.name || 'error'}` };
         } finally {
           clearTimeout(timeout);
         }

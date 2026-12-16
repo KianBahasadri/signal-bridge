@@ -5,6 +5,7 @@ const inSidebar = browser.extension?.getViews?.({ type: 'sidebar' })?.includes(w
 const form = document.getElementById('configForm');
 const guildInput = document.getElementById('guildId');
 const enabledBtn = document.getElementById('enabled');
+const grantCdnBtn = document.getElementById('grantCdn');
 const pinBtn = document.getElementById('pin');
 const statusEl = document.getElementById('status');
 const tabStatusEl = document.getElementById('tabStatus');
@@ -97,14 +98,38 @@ async function loadConfig() {
   }
   guildInput.value = cfg.guildId || '';
   isEnabled = cfg.enabled !== false;
+  grantCdnBtn.hidden = cfg.hasCdnPermission !== false;
   renderEnabledButton();
-  if (cfg.configured) {
+  if (cfg.hasCdnPermission === false) {
+    setStatus('Click Grant Attachment Access to decrypt Signal images.');
+  } else if (cfg.configured) {
     setStatus(isEnabled ? 'Ready to decrypt.' : 'Decryption paused.', isEnabled ? 'ok' : '');
   } else {
     setStatus('Enter your Discord Server Guild ID.');
   }
   refreshTabStatus();
 }
+
+grantCdnBtn.addEventListener('click', async () => {
+  try {
+    const granted = await browser.permissions.request({
+      origins: ['https://cdn.discordapp.com/*', 'https://media.discordapp.net/*'],
+    });
+    if (granted) {
+      grantCdnBtn.hidden = true;
+      await browser.runtime.sendMessage({
+        type: 'save-config',
+        guildId: guildInput.value.trim(),
+        enabled: isEnabled,
+      });
+      setStatus('Attachment access granted — reload Discord tab if images were open.', 'ok');
+    } else {
+      setStatus('Attachment permission declined.', 'error');
+    }
+  } catch {
+    setStatus('Could not request attachment permission.', 'error');
+  }
+});
 
 form.addEventListener('submit', async (event) => {
   event.preventDefault();

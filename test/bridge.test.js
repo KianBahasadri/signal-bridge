@@ -232,7 +232,6 @@ test('two-way router encrypts Signal->Discord, decrypts Discord->Signal, and blo
     keyBuf,
     guildId: GUILD_ID,
     allowedDiscordUserIds: new Set(['424242424242424242']),
-    allowPlaintextDiscordToSignal: false,
     sendToDiscord: async (content) => postedToDiscord.push(content),
     sendToSignal: async (text) => {
       sentToSignal.push(text);
@@ -258,35 +257,38 @@ test('two-way router encrypts Signal->Discord, decrypts Discord->Signal, and blo
   // 2. Unauthorized Discord user is blocked.
   const unauth = await router.handleDiscordMessage({
     authorId: '111111111111111111',
-    content: encryptEnvelope({ v: 1, d: 'd2s', s: 'You', t: Date.now(), b: 'nope' }, keyBuf, GUILD_ID),
+    authorName: 'Stranger',
+    content: encryptEnvelope({ v: 1, d: 'd2s', s: '', t: Date.now(), b: 'nope' }, keyBuf, GUILD_ID),
   });
   assert.equal(unauth.forwarded, false);
   assert.equal(unauth.reason, 'unauthorized-user');
 
-  // 3. Plaintext Discord message is ignored by default.
+  // 3. Unencrypted Discord message forwards with Discord username attribution.
   const plain = await router.handleDiscordMessage({
     authorId: '424242424242424242',
-    content: 'oops plaintext',
+    authorName: 'YortJort',
+    content: 'hello plain',
   });
-  assert.equal(plain.forwarded, false);
-  assert.equal(plain.reason, 'unencrypted-ignored');
+  assert.equal(plain.forwarded, true);
+  assert.equal(sentToSignal[0], '[Discord] YortJort: hello plain');
 
-  // 4. Encrypted Discord -> Signal works AND suppresses the resulting Signal sync echo.
+  // 4. Encrypted Discord -> Signal formats with username AND suppresses the resulting Signal sync echo.
   const encReply = encryptEnvelope(
-    { v: 1, d: 'd2s', s: 'You', t: Date.now(), b: 'secret discord reply' },
+    { v: 1, d: 'd2s', s: '', t: Date.now(), b: 'secret discord reply' },
     keyBuf,
     GUILD_ID
   );
   const res2 = await router.handleDiscordMessage({
     authorId: '424242424242424242',
+    authorName: 'YortJort',
     content: encReply,
   });
   assert.equal(res2.forwarded, true);
-  assert.deepEqual(sentToSignal, ['secret discord reply']);
+  assert.equal(sentToSignal[1], '[Discord] YortJort: secret discord reply');
 
   const echoRes = await router.handleSignalMessage({
     sender: 'You',
-    body: 'secret discord reply',
+    body: '[Discord] YortJort: secret discord reply',
     timestamp: 1734316555000,
     isSyncSent: true,
   });
@@ -364,6 +366,7 @@ test('two-way attachment routing encrypts Signal files, decrypts Discord .sb1 fi
     );
     const d2s = await router.handleDiscordMessage({
       authorId: '424242424242424242',
+      authorName: 'YortJort',
       content: encEnv,
       attachments: [
         { filename: 'att-0.sb1', url: 'https://cdn.discordapp.com/attachments/1/2/att-0.sb1', size: 64 },
@@ -372,9 +375,44 @@ test('two-way attachment routing encrypts Signal files, decrypts Discord .sb1 fi
     assert.equal(d2s.forwarded, true);
     assert.equal(d2s.attachments, 1);
     assert.equal(sentSignal.length, 1);
-    assert.equal(sentSignal[0].text, '');
+    assert.equal(sentSignal[0].text, '[Discord] YortJort:');
     assert.deepEqual(sentSignal[0].copies[0].data, Buffer.from('reply-png-bytes'));
     assert.equal(fs.existsSync(sentSignal[0].attachments[0]), false, 'Temp decrypted file cleaned up');
+
+    // Plain (unencrypted) Discord image attachment also forwards with username attribution
+    const plainImgBytes = Buffer.from('plain-discord-image-bytes');
+    const plainRouter = createBridgeRouter({
+      keyBuf: SHARED_KEY_BUFFER,
+      guildId: GUILD_ID,
+      signalConfigDir,
+      tmpDir: tmpRoot,
+      fetchFn: async () => ({
+        ok: true,
+        status: 200,
+        arrayBuffer: async () => plainImgBytes,
+      }),
+      sendToDiscord: async () => {},
+      sendToSignal: async (text, attachments) => {
+        const copies = attachments.map((p) => ({ path: p, data: fs.readFileSync(p) }));
+        sentSignal.push({ text, attachments, copies });
+        return { timestamp: 1734317000001 };
+      },
+      echoTracker: new EchoTracker(),
+      logger: { warn() {}, info() {}, error() {} },
+    });
+    const d2sPlain = await plainRouter.handleDiscordMessage({
+      authorId: '999999999999999999',
+      authorName: 'the_cleverest',
+      content: '',
+      attachments: [
+        { filename: 'meme.png', url: 'https://cdn.discordapp.com/attachments/1/2/meme.png', size: plainImgBytes.length },
+      ],
+    });
+    assert.equal(d2sPlain.forwarded, true);
+    assert.equal(d2sPlain.attachments, 1);
+    assert.equal(sentSignal[1].text, '[Discord] the_cleverest:');
+    assert.deepEqual(sentSignal[1].copies[0].data, plainImgBytes);
+    assert.equal(fs.existsSync(sentSignal[1].attachments[0]), false, 'Temp plain file cleaned up');
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

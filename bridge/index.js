@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
 const {
+  ATTACHMENT_MAGIC,
   MAX_ATTACHMENT_BYTES,
   MAX_ATTACHMENTS,
   SHARED_KEY_BUFFER,
@@ -104,7 +105,6 @@ function createBridgeRouter({
   keyBuf,
   guildId,
   allowedDiscordUserIds = null,
-  allowPlaintextDiscordToSignal = false,
   signalConfigDir = '/var/lib/signal-cli',
   tmpDir = '/tmp',
   fetchFn = globalThis.fetch,
@@ -214,11 +214,8 @@ function createBridgeRouter({
           }
         }
         plaintext = parts.join('\n').trim();
-      } else if (allowPlaintextDiscordToSignal) {
-        plaintext = content;
       } else {
-        logger.info('[bridge] Ignored unencrypted Discord message (use extension encrypted reply).');
-        return { forwarded: false, reason: 'unencrypted-ignored' };
+        plaintext = content;
       }
 
       const tempPaths = [];
@@ -228,7 +225,6 @@ function createBridgeRouter({
           if (!dcAtt || !isAllowedDiscordCdnUrl(dcAtt.url)) continue;
           const filename = String(dcAtt.filename || '');
           const meta = attMetas.find((m) => m.f === filename) || attMetas[i] || null;
-          if (!meta && !filename.endsWith('.sb1')) continue;
           if (Number.isFinite(dcAtt.size) && dcAtt.size > MAX_ATTACHMENT_BYTES + 1024) {
             logger.warn(`[bridge] Skipping oversized Discord attachment ${filename}`);
             continue;
@@ -239,10 +235,16 @@ function createBridgeRouter({
             throw new Error(`Failed downloading Discord attachment (${res.status})`);
           }
           const packed = Buffer.from(await res.arrayBuffer());
-          if (packed.length > MAX_ATTACHMENT_BYTES + 1024) {
-            throw new Error('Encrypted attachment exceeds size limit.');
+          if (packed.length === 0 || packed.length > MAX_ATTACHMENT_BYTES + 1024) {
+            throw new Error('Attachment exceeds size limit.');
           }
-          const plainBytes = decryptAttachment(packed, keyBuf, guildId);
+          const isEncryptedAtt =
+            (packed.length > ATTACHMENT_MAGIC.length + 28 &&
+              packed.subarray(0, ATTACHMENT_MAGIC.length).equals(ATTACHMENT_MAGIC)) ||
+            filename.endsWith('.sb1');
+          const plainBytes = isEncryptedAtt
+            ? decryptAttachment(packed, keyBuf, guildId)
+            : packed;
           const safeName = sanitizeFilename(meta?.n || filename.replace(/\.sb1$/, '') || 'attachment');
           const tempPath = path.join(
             tmpDir,
@@ -256,8 +258,11 @@ function createBridgeRouter({
           return { forwarded: false, reason: 'empty-plaintext' };
         }
 
-        const sent = await sendToSignal(plaintext, tempPaths);
-        echoTracker.remember(sent.timestamp, plaintext);
+        const author = (dcMsg.authorName || dcMsg.authorId || 'Discord').trim();
+        const signalText = plaintext ? `[Discord] ${author}: ${plaintext}` : `[Discord] ${author}:`;
+
+        const sent = await sendToSignal(signalText, tempPaths);
+        echoTracker.remember(sent.timestamp, signalText);
         return { forwarded: true, timestamp: sent.timestamp, attachments: tempPaths.length };
       } finally {
         for (const p of tempPaths) {
@@ -291,7 +296,6 @@ function parseConfig(env) {
     discordChannelId: (env.DISCORD_CHANNEL_ID || '').trim(),
     discordChannelName: (env.DISCORD_CHANNEL_NAME || 'tech-bros-2').trim(),
     allowedDiscordUserIds: allowedRaw.length > 0 ? new Set(allowedRaw) : null,
-    allowPlaintextDiscordToSignal: env.ALLOW_PLAINTEXT_DISCORD_TO_SIGNAL === 'true',
     signalAccount,
     signalGroupName: (env.SIGNAL_GROUP_NAME || 'Tech Bros 2').trim(),
     signalGroupId: (env.SIGNAL_GROUP_ID || '').trim(),
@@ -346,7 +350,6 @@ async function main() {
     keyBuf: cfg.keyBuf,
     guildId: cfg.guildId,
     allowedDiscordUserIds: cfg.allowedDiscordUserIds,
-    allowPlaintextDiscordToSignal: cfg.allowPlaintextDiscordToSignal,
     signalConfigDir: cfg.signalConfigDir,
     sendToDiscord: (content, files) => discord.sendMessage(content, files),
     sendToSignal: (text, attachments) => signal.sendGroupMessage(signalGroupId, text, attachments),

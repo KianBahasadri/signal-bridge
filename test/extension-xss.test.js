@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
-const { SHARED_ENCRYPTION_KEY, SHARED_KEY_BUFFER, decryptToken, encryptEnvelope, extractTokens } = require('../bridge/crypto');
+const { SHARED_ENCRYPTION_KEY, SHARED_KEY_BUFFER, decryptAttachment, decryptToken, encryptEnvelope, extractTokens } = require('../bridge/crypto');
 const extBg = require('../extension/background');
 
 const EXT_DIR = path.resolve(__dirname, '..', 'extension');
@@ -364,6 +364,7 @@ test('dynamic XSS test: SVG attachment (image/svg+xml) never renders inline <img
       }
       static revokeObjectURL() {}
     },
+    atob: (s) => Buffer.from(s, 'base64').toString('binary'),
     requestAnimationFrame: (fn) => setTimeout(fn, 0),
     MutationObserver: class {
       observe() {}
@@ -381,7 +382,7 @@ test('dynamic XSS test: SVG attachment (image/svg+xml) never renders inline <img
             return { ok: true, payload };
           }
           if (msg.type === 'decrypt-attachment') {
-            return { ok: true, bytes: svgBytes };
+            return { ok: true, b64: Buffer.from(svgBytes).toString('base64') };
           }
           return null;
         },
@@ -522,4 +523,132 @@ test('page-encrypt.js MAIN-world interceptor encrypts Discord XHR/fetch sends wh
   otherXhr.open('POST', `/api/v9/channels/${CHANNEL_ID}/messages`);
   otherXhr.send(JSON.stringify({ content: 'different server' }));
   assert.equal(JSON.parse(other.xhrCalls[0].body).content, 'different server');
+});
+
+test('page-encrypt.js encrypts 3-step native Discord Cloud Attachment uploads (POST /attachments -> PUT -> POST /messages)', async () => {
+  const { webcrypto } = require('node:crypto');
+  const TARGET_GUILD = '1582586164928319538';
+  const CHANNEL_ID = '1582586165817770046';
+  const UPLOAD_URL = 'https://discord-attachments-uploads-prd.storage.googleapis.com/signed-slot';
+  const UPLOADED_FILENAME = 'uuid/att-0.sb1';
+
+  const xhrCalls = [];
+  const msgListeners = [];
+
+  class FakeBlob {
+    constructor(parts, opts = {}) {
+      this._buf = Buffer.concat(
+        parts.map((p) =>
+          Buffer.isBuffer(p)
+            ? p
+            : ArrayBuffer.isView(p)
+              ? Buffer.from(p.buffer, p.byteOffset, p.byteLength)
+              : Buffer.from(String(p))
+        )
+      );
+      this.size = this._buf.length;
+      this.type = opts.type || '';
+    }
+    async arrayBuffer() {
+      return this._buf.buffer.slice(this._buf.byteOffset, this._buf.byteOffset + this._buf.byteLength);
+    }
+  }
+
+  class FakeXHR {
+    constructor() {
+      this._loadHandlers = [];
+      this.status = 0;
+      this.responseText = '';
+    }
+    open(method, url) {
+      this._m = method;
+      this._u = url;
+    }
+    addEventListener(type, fn) {
+      if (type === 'load') this._loadHandlers.push(fn);
+    }
+    send(body) {
+      xhrCalls.push({ method: this._m, url: this._u, body });
+      if (this._u.endsWith('/attachments')) {
+        this.status = 200;
+        this.responseText = JSON.stringify({
+          attachments: [{ id: 0, upload_url: UPLOAD_URL, upload_filename: UPLOADED_FILENAME }],
+        });
+        for (const fn of this._loadHandlers) fn();
+      }
+    }
+  }
+
+  const fakeWindow = {
+    addEventListener(type, fn) {
+      if (type === 'message') msgListeners.push(fn);
+    },
+    postMessage() {},
+    fetch: async () => ({ ok: true, status: 200 }),
+  };
+
+  const sandbox = {
+    XMLHttpRequest: FakeXHR,
+    Blob: FakeBlob,
+    window: fakeWindow,
+    location: { origin: 'https://discord.com', pathname: `/channels/${TARGET_GUILD}/${CHANNEL_ID}` },
+    URL,
+    crypto: webcrypto,
+    TextEncoder,
+    btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
+    atob: (s) => Buffer.from(s, 'base64').toString('binary'),
+  };
+  sandbox.fetch = fakeWindow.fetch;
+
+  const src = fs.readFileSync(path.join(EXT_DIR, 'page-encrypt.js'), 'utf8');
+  vm.runInNewContext(src, sandbox);
+  for (const fn of msgListeners) {
+    fn({
+      source: fakeWindow,
+      origin: 'https://discord.com',
+      data: { __sbConfig: true, enabled: true, guildId: TARGET_GUILD },
+    });
+  }
+
+  // Step 1: POST /attachments
+  const rawCat = Buffer.from('fake-png-cat-image-bytes');
+  const initXhr = new sandbox.XMLHttpRequest();
+  initXhr.open('POST', `/api/v9/channels/${CHANNEL_ID}/attachments`);
+  initXhr.send(JSON.stringify({ files: [{ id: '0', filename: 'cat.png', file_size: rawCat.length }] }));
+  const initSent = JSON.parse(xhrCalls[0].body);
+  assert.equal(initSent.files[0].filename, 'att-0.sb1');
+  assert.equal(initSent.files[0].file_size, rawCat.length + 32);
+
+  // Step 2: PUT upload_url
+  const putXhr = new sandbox.XMLHttpRequest();
+  putXhr.open('PUT', UPLOAD_URL);
+  putXhr.send(new FakeBlob([rawCat], { type: 'image/png' }));
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(xhrCalls.length, 2);
+  const uploadedBlob = xhrCalls[1].body;
+  assert.equal(uploadedBlob.size, rawCat.length + 32);
+  assert.deepEqual(decryptAttachment(uploadedBlob._buf, SHARED_KEY_BUFFER, TARGET_GUILD), rawCat);
+
+  // Step 3: POST /messages with caption ''
+  const msgXhr = new sandbox.XMLHttpRequest();
+  msgXhr.open('POST', `/api/v9/channels/${CHANNEL_ID}/messages`);
+  msgXhr.send(
+    JSON.stringify({
+      content: '',
+      attachments: [{ id: '0', filename: 'cat.png', uploaded_filename: UPLOADED_FILENAME }],
+    })
+  );
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(xhrCalls.length, 3);
+  const msgBody = JSON.parse(xhrCalls[2].body);
+  assert.equal(msgBody.attachments[0].filename, 'att-0.sb1');
+  assert.ok(msgBody.content.startsWith('[SB1:'));
+  const [token] = extractTokens(msgBody.content);
+  const dec = decryptToken(token, SHARED_KEY_BUFFER, TARGET_GUILD);
+  assert.equal(dec.b, '');
+  assert.equal(dec.a.length, 1);
+  assert.equal(dec.a[0].f, 'att-0.sb1');
+  assert.equal(dec.a[0].n, 'cat.png');
+  assert.equal(dec.a[0].m, 'image/png');
+  assert.equal(dec.a[0].z, rawCat.length);
 });
