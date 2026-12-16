@@ -5,7 +5,7 @@
 - [extension.md](extension.md) — Firefox MV3 extension architecture, permissions, encrypted reply composer, local signing (`sign.sh`), and GitHub Releases auto-updates.
 - [guaranine-deployment.md](guaranine-deployment.md) — Non-root Dockerfile, `k8s/stack.yaml` restricted PodSecurity/NetworkPolicy manifests, Secret loading, and one-time `signal-cli` linking.
 
-_Generated before initial commit on 2026-12-15._
+_Generated from commit `c9e11ad` on 2026-12-15._
 
 ## Notes
 
