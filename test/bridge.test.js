@@ -294,3 +294,88 @@ test('two-way router encrypts Signal->Discord, decrypts Discord->Signal, and blo
   assert.equal(echoRes.reason, 'bridge-echo');
   assert.equal(postedToDiscord.length, 1);
 });
+
+test('two-way attachment routing encrypts Signal files, decrypts Discord .sb1 files, and cleans temp files', async () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const { decryptAttachment, encryptAttachment } = require('../bridge/crypto');
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-att-test-'));
+  try {
+    const signalConfigDir = path.join(tmpRoot, 'signal-cli');
+    const attDir = path.join(signalConfigDir, 'attachments');
+    fs.mkdirSync(attDir, { recursive: true });
+    const srcAttPath = path.join(attDir, 'abc123.jpg');
+    const rawImage = Buffer.from('fake-jpeg-bytes-1234');
+    fs.writeFileSync(srcAttPath, rawImage);
+
+    const posted = [];
+    const sentSignal = [];
+
+    const router = createBridgeRouter({
+      keyBuf: SHARED_KEY_BUFFER,
+      guildId: GUILD_ID,
+      signalConfigDir,
+      tmpDir: tmpRoot,
+      fetchFn: async () => ({
+        ok: true,
+        status: 200,
+        arrayBuffer: async () => encryptAttachment(Buffer.from('reply-png-bytes'), SHARED_KEY_BUFFER, GUILD_ID),
+      }),
+      sendToDiscord: async (content, files) => posted.push({ content, files }),
+      sendToSignal: async (text, attachments) => {
+        const copies = attachments.map((p) => ({ path: p, data: fs.readFileSync(p) }));
+        sentSignal.push({ text, attachments, copies });
+        return { timestamp: 1734317000000 };
+      },
+      echoTracker: new EchoTracker(),
+      logger: { warn() {}, info() {}, error() {} },
+    });
+
+    // Signal -> Discord with attachment
+    const s2d = await router.handleSignalMessage({
+      sender: 'Alice',
+      body: 'check this photo',
+      timestamp: 1734316900000,
+      attachments: [{ id: 'abc123.jpg', contentType: 'image/jpeg', filename: 'photo.jpg', size: rawImage.length }],
+      isSyncSent: false,
+    });
+    assert.equal(s2d.forwarded, true);
+    assert.equal(s2d.attachments, 1);
+    assert.equal(posted.length, 1);
+    assert.equal(posted[0].files.length, 1);
+    assert.equal(posted[0].files[0].name, 'att-0.sb1');
+    assert.deepEqual(decryptAttachment(posted[0].files[0].data, SHARED_KEY_BUFFER, GUILD_ID), rawImage);
+    assert.equal(fs.existsSync(srcAttPath), false, 'Signal source attachment cleaned up after forwarding');
+
+    // Discord -> Signal with .sb1 attachment
+    const encEnv = encryptEnvelope(
+      {
+        v: 1,
+        d: 'd2s',
+        s: 'You',
+        t: Date.now(),
+        b: '',
+        a: [{ f: 'att-0.sb1', n: 'pic.png', m: 'image/png', z: 15 }],
+      },
+      SHARED_KEY_BUFFER,
+      GUILD_ID
+    );
+    const d2s = await router.handleDiscordMessage({
+      authorId: '424242424242424242',
+      content: encEnv,
+      attachments: [
+        { filename: 'att-0.sb1', url: 'https://cdn.discordapp.com/attachments/1/2/att-0.sb1', size: 64 },
+      ],
+    });
+    assert.equal(d2s.forwarded, true);
+    assert.equal(d2s.attachments, 1);
+    assert.equal(sentSignal.length, 1);
+    assert.equal(sentSignal[0].text, '');
+    assert.deepEqual(sentSignal[0].copies[0].data, Buffer.from('reply-png-bytes'));
+    assert.equal(fs.existsSync(sentSignal[0].attachments[0]), false, 'Temp decrypted file cleaned up');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

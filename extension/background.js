@@ -19,6 +19,12 @@ const DISCORD_MAX_CHARS = 2000;
 const MAX_SENDER_CHARS = 128;
 const MAX_QUOTE_CHARS = 300;
 const MAX_BODY_CHARS = 4000;
+const ATTACHMENT_MAGIC = new Uint8Array([0x53, 0x42, 0x31, 0x41]); // "SB1A"
+const MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024;
+const MAX_ATTACHMENTS = 10;
+const ATT_FILENAME_REGEX = /^att-\d+\.sb1$/;
+const ATTACHMENT_HOSTS = new Set(['cdn.discordapp.com', 'media.discordapp.net']);
+const ATTACHMENT_TIMEOUT_MS = 15_000;
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder('utf-8', { fatal: true });
@@ -63,11 +69,118 @@ function makeAad(guildId) {
   return textEncoder.encode(`signal-bridge:v1:${guildId}`);
 }
 
+function makeAttachmentAad(guildId) {
+  return textEncoder.encode(`signal-bridge:v1:att:${guildId}`);
+}
+
+function sanitizeFilename(name, fallback = 'attachment') {
+  if (typeof name !== 'string') return fallback;
+  const cleaned = name
+    .replace(/[\x00-\x1f\x7f/\\]/g, '_')
+    .replace(/^\.+/, '')
+    .trim()
+    .slice(0, 120);
+  return cleaned || fallback;
+}
+
+async function encryptAttachmentBytes(plainBytes, guildId, key) {
+  if (!GUILD_ID_REGEX.test(guildId)) {
+    throw new Error('Invalid guild ID.');
+  }
+  const input = plainBytes instanceof Uint8Array ? plainBytes : new Uint8Array(plainBytes);
+  if (input.length === 0 || input.length > MAX_ATTACHMENT_BYTES) {
+    throw new Error(`Attachment must be between 1 byte and 8 MiB.`);
+  }
+  const iv = crypto.getRandomValues(new Uint8Array(IV_BYTES));
+  const cipherBuf = await crypto.subtle.encrypt(
+    {
+      name: 'AES-GCM',
+      iv,
+      additionalData: makeAttachmentAad(guildId),
+      tagLength: 128,
+    },
+    key,
+    input
+  );
+  const cipherBytes = new Uint8Array(cipherBuf);
+  const packed = new Uint8Array(ATTACHMENT_MAGIC.length + IV_BYTES + cipherBytes.length);
+  packed.set(ATTACHMENT_MAGIC, 0);
+  packed.set(iv, ATTACHMENT_MAGIC.length);
+  packed.set(cipherBytes, ATTACHMENT_MAGIC.length + IV_BYTES);
+  return packed;
+}
+
+async function decryptAttachmentBytes(packedBytes, guildId, key) {
+  if (!GUILD_ID_REGEX.test(guildId)) {
+    throw new Error('Invalid guild ID.');
+  }
+  const packed = packedBytes instanceof Uint8Array ? packedBytes : new Uint8Array(packedBytes);
+  if (packed.length <= ATTACHMENT_MAGIC.length + IV_BYTES + TAG_BYTES) {
+    throw new Error('Encrypted attachment too short.');
+  }
+  for (let i = 0; i < ATTACHMENT_MAGIC.length; i += 1) {
+    if (packed[i] !== ATTACHMENT_MAGIC[i]) {
+      throw new Error('Invalid encrypted attachment header.');
+    }
+  }
+  const offset = ATTACHMENT_MAGIC.length;
+  const iv = packed.subarray(offset, offset + IV_BYTES);
+  const ciphertextAndTag = packed.subarray(offset + IV_BYTES);
+  const plainBuf = await crypto.subtle.decrypt(
+    {
+      name: 'AES-GCM',
+      iv,
+      additionalData: makeAttachmentAad(guildId),
+      tagLength: 128,
+    },
+    key,
+    ciphertextAndTag
+  );
+  return new Uint8Array(plainBuf);
+}
+
+function isAllowedAttachmentUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === 'https:' && ATTACHMENT_HOSTS.has(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
 function sanitizeDecryptedPayload(parsed) {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || parsed.v !== 1) {
     throw new Error('Unsupported message payload.');
   }
-  if (typeof parsed.b !== 'string' || parsed.b.length === 0) {
+
+  const attachments = [];
+  if (Array.isArray(parsed.a)) {
+    for (const rawAtt of parsed.a.slice(0, MAX_ATTACHMENTS)) {
+      if (
+        !rawAtt ||
+        typeof rawAtt !== 'object' ||
+        Array.isArray(rawAtt) ||
+        typeof rawAtt.f !== 'string' ||
+        !ATT_FILENAME_REGEX.test(rawAtt.f)
+      ) {
+        continue;
+      }
+      const att = Object.create(null);
+      att.f = rawAtt.f;
+      att.n = sanitizeFilename(rawAtt.n);
+      att.m = typeof rawAtt.m === 'string' && rawAtt.m.trim()
+        ? rawAtt.m.trim().toLowerCase().slice(0, 100)
+        : 'application/octet-stream';
+      att.z = Number.isSafeInteger(rawAtt.z) && rawAtt.z >= 0 && rawAtt.z <= MAX_ATTACHMENT_BYTES
+        ? rawAtt.z
+        : 0;
+      attachments.push(att);
+    }
+  }
+
+  const bodyStr = typeof parsed.b === 'string' ? parsed.b.slice(0, MAX_BODY_CHARS) : '';
+  if (bodyStr.length === 0 && attachments.length === 0) {
     throw new Error('Empty decrypted body.');
   }
 
@@ -76,7 +189,11 @@ function sanitizeDecryptedPayload(parsed) {
   clean.d = parsed.d === 'd2s' ? 'd2s' : 's2d';
   clean.s = typeof parsed.s === 'string' ? parsed.s.trim().slice(0, MAX_SENDER_CHARS) : '';
   clean.t = Number.isSafeInteger(parsed.t) && parsed.t > 0 ? parsed.t : 0;
-  clean.b = parsed.b.slice(0, MAX_BODY_CHARS);
+  clean.b = bodyStr;
+
+  if (attachments.length > 0) {
+    clean.a = attachments;
+  }
 
   if (parsed.q && typeof parsed.q === 'object' && !Array.isArray(parsed.q) && typeof parsed.q.b === 'string') {
     const quoteBody = parsed.q.b.trim().slice(0, MAX_QUOTE_CHARS);
@@ -172,13 +289,17 @@ function splitByCodePoints(str, maxChars) {
   return parts;
 }
 
-async function encryptBodyWithKey(body, guildId, key) {
-  if (typeof body !== 'string' || !body.trim()) {
+async function encryptBodyWithKey(body, guildId, key, attachmentsMeta = []) {
+  const trimmed = typeof body === 'string' ? body.trim().slice(0, MAX_BODY_CHARS) : '';
+  const hasAttachments = Array.isArray(attachmentsMeta) && attachmentsMeta.length > 0;
+  if (!trimmed && !hasAttachments) {
     throw new Error('Message cannot be empty.');
   }
-  const trimmed = body.trim().slice(0, MAX_BODY_CHARS);
   const now = Date.now();
   const basePayload = { v: 1, d: 'd2s', s: 'You', t: now, b: trimmed };
+  if (hasAttachments) {
+    basePayload.a = attachmentsMeta.slice(0, MAX_ATTACHMENTS);
+  }
   const single = await encryptSingleEnvelope(basePayload, guildId, key);
   if (single.length <= DISCORD_MAX_CHARS) {
     return [single];
@@ -186,19 +307,18 @@ async function encryptBodyWithKey(body, guildId, key) {
 
   let chunkChars = 700;
   while (chunkChars >= 120) {
-    const parts = splitByCodePoints(trimmed, chunkChars);
+    const rawParts = splitByCodePoints(trimmed, chunkChars);
+    const parts = rawParts.length > 0 ? rawParts : [''];
     if (parts.length > 20) {
       throw new Error('Message too long.');
     }
     const envelopes = [];
     for (let i = 0; i < parts.length; i += 1) {
-      envelopes.push(
-        await encryptSingleEnvelope(
-          { v: 1, d: 'd2s', s: 'You', t: now, b: parts[i], p: [i + 1, parts.length] },
-          guildId,
-          key
-        )
-      );
+      const partPayload = { v: 1, d: 'd2s', s: 'You', t: now, b: parts[i], p: [i + 1, parts.length] };
+      if (i === 0 && hasAttachments) {
+        partPayload.a = attachmentsMeta.slice(0, MAX_ATTACHMENTS);
+      }
+      envelopes.push(await encryptSingleEnvelope(partPayload, guildId, key));
     }
     if (envelopes.every((e) => e.length <= DISCORD_MAX_CHARS)) {
       return envelopes;
@@ -438,10 +558,82 @@ if (typeof browser !== 'undefined' && browser.runtime && browser.runtime.onMessa
           return { ok: false, error: 'guild-mismatch' };
         }
         try {
-          const envelopes = await encryptBodyWithKey(message.body, config.guildId, cryptoKey);
+          const envelopes = await encryptBodyWithKey(
+            message.body,
+            config.guildId,
+            cryptoKey,
+            message.attachments
+          );
           return { ok: true, envelopes };
         } catch (err) {
           return { ok: false, error: err.message || 'encrypt-failed' };
+        }
+      }
+
+      case 'decrypt-attachment': {
+        if (!config.enabled || !cryptoKey || !config.guildId) {
+          return { ok: false, error: 'not-configured' };
+        }
+        const senderGuildId = extractGuildIdFromUrl(sender.url || sender.tab?.url || '');
+        if (!senderGuildId || senderGuildId !== config.guildId || message.guildId !== config.guildId) {
+          return { ok: false, error: 'guild-mismatch' };
+        }
+        if (!isAllowedAttachmentUrl(message.url)) {
+          return { ok: false, error: 'invalid-attachment-url' };
+        }
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), ATTACHMENT_TIMEOUT_MS);
+        try {
+          const response = await fetch(message.url, { signal: controller.signal });
+          if (!response.ok) {
+            return { ok: false, error: `HTTP ${response.status}` };
+          }
+          const lenHeader = Number(response.headers.get('content-length') || 0);
+          if (lenHeader > MAX_ATTACHMENT_BYTES + 1024) {
+            return { ok: false, error: 'attachment-too-large' };
+          }
+          const packed = new Uint8Array(await response.arrayBuffer());
+          if (packed.length > MAX_ATTACHMENT_BYTES + 1024) {
+            return { ok: false, error: 'attachment-too-large' };
+          }
+          const bytes = await decryptAttachmentBytes(packed, config.guildId, cryptoKey);
+          return { ok: true, bytes };
+        } catch {
+          return { ok: false, error: 'decrypt-attachment-failed' };
+        } finally {
+          clearTimeout(timeout);
+        }
+      }
+
+      case 'encrypt-attachment': {
+        if (!config.enabled || !cryptoKey || !config.guildId) {
+          return { ok: false, error: 'not-configured' };
+        }
+        const senderGuildId = extractGuildIdFromUrl(sender.url || sender.tab?.url || '');
+        if (!senderGuildId || senderGuildId !== config.guildId || message.guildId !== config.guildId) {
+          return { ok: false, error: 'guild-mismatch' };
+        }
+        try {
+          const plain = message.bytes instanceof Uint8Array
+            ? message.bytes
+            : new Uint8Array(message.bytes || []);
+          const encryptedBytes = await encryptAttachmentBytes(plain, config.guildId, cryptoKey);
+          const safeName = sanitizeFilename(message.name);
+          const safeMime = typeof message.mime === 'string' && message.mime.trim()
+            ? message.mime.trim().toLowerCase().slice(0, 100)
+            : 'application/octet-stream';
+          return {
+            ok: true,
+            encryptedBytes,
+            meta: {
+              f: 'att-0.sb1',
+              n: safeName,
+              m: safeMime,
+              z: plain.length,
+            },
+          };
+        } catch (err) {
+          return { ok: false, error: err.message || 'encrypt-attachment-failed' };
         }
       }
 
@@ -462,11 +654,14 @@ if (typeof browser !== 'undefined' && browser.runtime && browser.runtime.onMessa
 
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
+    MAX_ATTACHMENT_BYTES,
     SHARED_KEY_B64,
     base64UrlToBytes,
     bytesToBase64Url,
     compareVersions,
+    decryptAttachmentBytes,
     decryptTokenWithKey,
+    encryptAttachmentBytes,
     encryptBodyWithKey,
     extractGuildIdFromUrl,
     importAesKey,

@@ -60,14 +60,19 @@ class DiscordClient {
       Authorization: `Bot ${this.token}`,
       'User-Agent': USER_AGENT,
     };
+    const isForm = typeof FormData !== 'undefined' && body instanceof FormData;
     const init = {
       method,
       headers,
-      signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+      signal: AbortSignal.timeout(isForm ? 30_000 : HTTP_TIMEOUT_MS),
     };
     if (body !== undefined) {
-      headers['Content-Type'] = 'application/json';
-      init.body = JSON.stringify(body);
+      if (isForm) {
+        init.body = body;
+      } else {
+        headers['Content-Type'] = 'application/json';
+        init.body = JSON.stringify(body);
+      }
     }
 
     const res = await this.fetchFn(`${DISCORD_API_BASE}${path}`, init);
@@ -152,9 +157,21 @@ class DiscordClient {
     return this.channelId;
   }
 
-  async sendMessage(content) {
+  async sendMessage(content, files = []) {
     if (!this.channelId) {
       throw new Error('Discord target channel has not been resolved.');
+    }
+    if (Array.isArray(files) && files.length > 0) {
+      const form = new FormData();
+      form.append(
+        'payload_json',
+        JSON.stringify({ content, allowed_mentions: { parse: [] } })
+      );
+      files.forEach((file, idx) => {
+        const blob = new Blob([file.data], { type: 'application/octet-stream' });
+        form.append(`files[${idx}]`, blob, file.name);
+      });
+      return this.apiRequest('POST', `/channels/${this.channelId}/messages`, form);
     }
     return this.apiRequest('POST', `/channels/${this.channelId}/messages`, {
       content,
@@ -330,6 +347,7 @@ class DiscordClient {
             authorId: d.author.id,
             authorName: d.author.global_name || d.author.username || d.author.id,
             content: typeof d.content === 'string' ? d.content : '',
+            attachments: Array.isArray(d.attachments) ? d.attachments : [],
           })
         ).catch((err) => {
           this.logger.error('[discord] onMessage handler failed:', err.message);

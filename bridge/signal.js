@@ -1,6 +1,7 @@
 'use strict';
 
 const { spawn } = require('node:child_process');
+const path = require('node:path');
 const readline = require('node:readline');
 
 const DEFAULT_RPC_TIMEOUT_MS = 15_000;
@@ -32,7 +33,22 @@ function extractSignalGroupMessage(envelope, targetGroupId, ownAccount) {
   }
 
   const body = typeof msg.message === 'string' ? msg.message.trim() : '';
-  if (!body) {
+  const attachments = [];
+  if (Array.isArray(msg.attachments)) {
+    for (const att of msg.attachments) {
+      if (!att || typeof att !== 'object') continue;
+      const id = typeof att.id === 'string' ? att.id.trim() : '';
+      if (!id || path.basename(id) !== id) continue;
+      attachments.push({
+        id,
+        contentType: typeof att.contentType === 'string' ? att.contentType : 'application/octet-stream',
+        filename: typeof att.filename === 'string' && att.filename ? att.filename : id,
+        size: Number.isSafeInteger(att.size) ? att.size : 0,
+      });
+    }
+  }
+
+  if (!body && attachments.length === 0) {
     return null;
   }
 
@@ -71,6 +87,7 @@ function extractSignalGroupMessage(envelope, targetGroupId, ownAccount) {
     body,
     timestamp,
     quote,
+    attachments,
     isSyncSent,
   };
 }
@@ -204,11 +221,15 @@ class SignalClient {
     return resolved;
   }
 
-  async sendGroupMessage(groupId, message) {
-    const result = await this.call('send', {
-      groupId,
-      message,
-    });
+  async sendGroupMessage(groupId, message, attachments = []) {
+    const params = { groupId };
+    if (typeof message === 'string' && message.length > 0) {
+      params.message = message;
+    }
+    if (Array.isArray(attachments) && attachments.length > 0) {
+      params.attachments = attachments;
+    }
+    const result = await this.call('send', params);
     const timestamp =
       result && Number.isSafeInteger(result.timestamp) ? result.timestamp : Date.now();
     return { timestamp, result };

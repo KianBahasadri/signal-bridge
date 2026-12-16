@@ -124,3 +124,59 @@ test('prototype pollution payload cannot pollute Object.prototype', () => {
   assert.equal(Object.getPrototypeOf(sanitized), null);
   assert.equal(sanitized.b, 'hi');
 });
+
+test('binary attachment crypto round-trips between Node and Web Crypto with guild AAD binding', async () => {
+  const keyBuf = bridgeCrypto.SHARED_KEY_BUFFER;
+  const webKey = await extBg.importAesKey(extBg.SHARED_KEY_B64);
+  const sample = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+
+  // Node -> Web Crypto
+  const packedNode = bridgeCrypto.encryptAttachment(sample, keyBuf, GUILD_A);
+  assert.equal(packedNode.subarray(0, 4).toString('ascii'), 'SB1A');
+  const decWeb = await extBg.decryptAttachmentBytes(packedNode, GUILD_A, webKey);
+  assert.deepEqual(Buffer.from(decWeb), sample);
+
+  // Web Crypto -> Node
+  const packedWeb = await extBg.encryptAttachmentBytes(sample, GUILD_A, webKey);
+  const decNode = bridgeCrypto.decryptAttachment(Buffer.from(packedWeb), keyBuf, GUILD_A);
+  assert.deepEqual(decNode, sample);
+
+  // Wrong guild fails
+  assert.throws(() => bridgeCrypto.decryptAttachment(packedNode, keyBuf, GUILD_B));
+  await assert.rejects(() => extBg.decryptAttachmentBytes(packedNode, GUILD_B, webKey));
+
+  // Tampered byte fails
+  const tampered = Buffer.from(packedNode);
+  tampered[tampered.length - 1] ^= 0x01;
+  assert.throws(() => bridgeCrypto.decryptAttachment(tampered, keyBuf, GUILD_A));
+  await assert.rejects(() => extBg.decryptAttachmentBytes(tampered, GUILD_A, webKey));
+
+  // Invalid magic fails
+  const badMagic = Buffer.from(packedNode);
+  badMagic[0] = 0x58;
+  assert.throws(() => bridgeCrypto.decryptAttachment(badMagic, keyBuf, GUILD_A));
+  await assert.rejects(() => extBg.decryptAttachmentBytes(badMagic, GUILD_A, webKey));
+});
+
+test('attachment-only envelope with empty body round-trips cleanly', async () => {
+  const keyBuf = bridgeCrypto.SHARED_KEY_BUFFER;
+  const webKey = await extBg.importAesKey(extBg.SHARED_KEY_B64);
+  const env = bridgeCrypto.encryptEnvelope(
+    {
+      v: 1,
+      d: 's2d',
+      s: 'Alice',
+      t: 1734316322000,
+      b: '',
+      a: [{ f: 'att-0.sb1', n: '../photo.jpg', m: 'image/jpeg', z: 1234 }],
+    },
+    keyBuf,
+    GUILD_A
+  );
+  const [token] = bridgeCrypto.extractTokens(env);
+  const dec = await extBg.decryptTokenWithKey(token, GUILD_A, webKey);
+  assert.equal(dec.b, '');
+  assert.equal(dec.a.length, 1);
+  assert.equal(dec.a[0].f, 'att-0.sb1');
+  assert.equal(dec.a[0].n, '_photo.jpg');
+});

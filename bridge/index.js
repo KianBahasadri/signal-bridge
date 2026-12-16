@@ -1,13 +1,19 @@
 'use strict';
 
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
 const {
+  MAX_ATTACHMENT_BYTES,
+  MAX_ATTACHMENTS,
   SHARED_KEY_BUFFER,
+  decryptAttachment,
   decryptToken,
+  encryptAttachment,
   encryptChunked,
   extractTokens,
+  sanitizeFilename,
   validateGuildId,
 } = require('./crypto');
 const { DiscordClient } = require('./discord');
@@ -82,11 +88,26 @@ class EchoTracker {
   }
 }
 
+function isAllowedDiscordCdnUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    return (
+      parsed.protocol === 'https:' &&
+      (parsed.hostname === 'cdn.discordapp.com' || parsed.hostname === 'media.discordapp.net')
+    );
+  } catch {
+    return false;
+  }
+}
+
 function createBridgeRouter({
   keyBuf,
   guildId,
   allowedDiscordUserIds = null,
   allowPlaintextDiscordToSignal = false,
+  signalConfigDir = '/var/lib/signal-cli',
+  tmpDir = '/tmp',
+  fetchFn = globalThis.fetch,
   sendToDiscord,
   sendToSignal,
   echoTracker = new EchoTracker(),
@@ -97,22 +118,69 @@ function createBridgeRouter({
       if (sigMsg.isSyncSent && echoTracker.consumeIfBridgeEcho(sigMsg.timestamp, sigMsg.body)) {
         return { forwarded: false, reason: 'bridge-echo' };
       }
+
+      const files = [];
+      const attMetas = [];
+      const cleanupPaths = [];
+      const notes = [];
+
+      for (const att of (sigMsg.attachments || []).slice(0, MAX_ATTACHMENTS)) {
+        if (!att.id || path.basename(att.id) !== att.id) continue;
+        const srcPath = path.join(signalConfigDir, 'attachments', att.id);
+        let raw;
+        try {
+          raw = await fs.promises.readFile(srcPath);
+        } catch (err) {
+          logger.warn(`[bridge] Could not read Signal attachment ${att.id}:`, err.message);
+          notes.push(`[Attachment unavailable: ${sanitizeFilename(att.filename || att.id)}]`);
+          continue;
+        }
+        if (raw.length === 0 || raw.length > MAX_ATTACHMENT_BYTES) {
+          notes.push(`[Attachment omitted: ${sanitizeFilename(att.filename || att.id)} (>8 MiB)]`);
+          await fs.promises.unlink(srcPath).catch(() => {});
+          continue;
+        }
+        const encName = `att-${files.length}.sb1`;
+        const encBytes = encryptAttachment(raw, keyBuf, guildId);
+        files.push({ name: encName, data: encBytes });
+        attMetas.push({
+          f: encName,
+          n: sanitizeFilename(att.filename || att.id),
+          m: att.contentType || 'application/octet-stream',
+          z: raw.length,
+        });
+        cleanupPaths.push(srcPath);
+      }
+
+      const bodyParts = [];
+      if (sigMsg.body) bodyParts.push(sigMsg.body);
+      if (notes.length > 0) bodyParts.push(notes.join('\n'));
+      const finalBody = bodyParts.join('\n');
+
+      if (!finalBody && attMetas.length === 0) {
+        return { forwarded: false, reason: 'empty' };
+      }
+
       const envelopes = encryptChunked(
         {
           v: 1,
           d: 's2d',
           s: sigMsg.sender,
           t: sigMsg.timestamp,
-          b: sigMsg.body,
+          b: finalBody,
           q: sigMsg.quote || undefined,
+          a: attMetas.length > 0 ? attMetas : undefined,
         },
         keyBuf,
         guildId
       );
-      for (const envelope of envelopes) {
-        await sendToDiscord(envelope);
+      for (let i = 0; i < envelopes.length; i += 1) {
+        await sendToDiscord(envelopes[i], i === 0 ? files : []);
       }
-      return { forwarded: true, chunks: envelopes.length };
+      for (const p of cleanupPaths) {
+        await fs.promises.unlink(p).catch(() => {});
+      }
+      return { forwarded: true, chunks: envelopes.length, attachments: files.length };
     },
 
     async handleDiscordMessage(dcMsg) {
@@ -122,12 +190,14 @@ function createBridgeRouter({
       }
 
       const content = (dcMsg.content || '').trim();
-      if (!content) {
+      const dcAttachments = Array.isArray(dcMsg.attachments) ? dcMsg.attachments : [];
+      if (!content && dcAttachments.length === 0) {
         return { forwarded: false, reason: 'empty' };
       }
 
       const tokens = extractTokens(content);
-      let plaintext;
+      let plaintext = '';
+      const attMetas = [];
       if (tokens.length > 0) {
         const parts = [];
         for (const token of tokens) {
@@ -138,7 +208,10 @@ function createBridgeRouter({
             logger.warn('[bridge] Rejected undecryptable [SB1:...] message:', err.message);
             return { forwarded: false, reason: 'decrypt-failed' };
           }
-          parts.push(decrypted.b);
+          if (decrypted.b) parts.push(decrypted.b);
+          if (Array.isArray(decrypted.a)) {
+            attMetas.push(...decrypted.a);
+          }
         }
         plaintext = parts.join('\n').trim();
       } else if (allowPlaintextDiscordToSignal) {
@@ -148,13 +221,49 @@ function createBridgeRouter({
         return { forwarded: false, reason: 'unencrypted-ignored' };
       }
 
-      if (!plaintext) {
-        return { forwarded: false, reason: 'empty-plaintext' };
-      }
+      const tempPaths = [];
+      try {
+        for (let i = 0; i < Math.min(dcAttachments.length, MAX_ATTACHMENTS); i += 1) {
+          const dcAtt = dcAttachments[i];
+          if (!dcAtt || !isAllowedDiscordCdnUrl(dcAtt.url)) continue;
+          const filename = String(dcAtt.filename || '');
+          const meta = attMetas.find((m) => m.f === filename) || attMetas[i] || null;
+          if (!meta && !filename.endsWith('.sb1')) continue;
+          if (Number.isFinite(dcAtt.size) && dcAtt.size > MAX_ATTACHMENT_BYTES + 1024) {
+            logger.warn(`[bridge] Skipping oversized Discord attachment ${filename}`);
+            continue;
+          }
 
-      const sent = await sendToSignal(plaintext);
-      echoTracker.remember(sent.timestamp, plaintext);
-      return { forwarded: true, timestamp: sent.timestamp };
+          const res = await fetchFn(dcAtt.url, { signal: AbortSignal.timeout(15_000) });
+          if (!res.ok) {
+            throw new Error(`Failed downloading Discord attachment (${res.status})`);
+          }
+          const packed = Buffer.from(await res.arrayBuffer());
+          if (packed.length > MAX_ATTACHMENT_BYTES + 1024) {
+            throw new Error('Encrypted attachment exceeds size limit.');
+          }
+          const plainBytes = decryptAttachment(packed, keyBuf, guildId);
+          const safeName = sanitizeFilename(meta?.n || filename.replace(/\.sb1$/, '') || 'attachment');
+          const tempPath = path.join(
+            tmpDir,
+            `sb-${crypto.randomBytes(6).toString('hex')}-${safeName}`
+          );
+          await fs.promises.writeFile(tempPath, plainBytes, { mode: 0o600 });
+          tempPaths.push(tempPath);
+        }
+
+        if (!plaintext && tempPaths.length === 0) {
+          return { forwarded: false, reason: 'empty-plaintext' };
+        }
+
+        const sent = await sendToSignal(plaintext, tempPaths);
+        echoTracker.remember(sent.timestamp, plaintext);
+        return { forwarded: true, timestamp: sent.timestamp, attachments: tempPaths.length };
+      } finally {
+        for (const p of tempPaths) {
+          await fs.promises.unlink(p).catch(() => {});
+        }
+      }
     },
   };
 }
@@ -238,8 +347,9 @@ async function main() {
     guildId: cfg.guildId,
     allowedDiscordUserIds: cfg.allowedDiscordUserIds,
     allowPlaintextDiscordToSignal: cfg.allowPlaintextDiscordToSignal,
-    sendToDiscord: (content) => discord.sendMessage(content),
-    sendToSignal: (text) => signal.sendGroupMessage(signalGroupId, text),
+    signalConfigDir: cfg.signalConfigDir,
+    sendToDiscord: (content, files) => discord.sendMessage(content, files),
+    sendToSignal: (text, attachments) => signal.sendGroupMessage(signalGroupId, text, attachments),
   });
 
   function shutdown(code = 0) {

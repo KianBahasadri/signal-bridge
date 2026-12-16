@@ -15,6 +15,10 @@ const MAX_SENDER_CHARS = 128;
 const MAX_QUOTE_CHARS = 300;
 const MAX_BODY_CHARS = 4000;
 const SHARED_ENCRYPTION_KEY = 'y5cw7H3IDIXi-ylMRngWAhV53s1N1fr2Dv5yyxkkLM4';
+const ATTACHMENT_MAGIC = Buffer.from('SB1A', 'ascii');
+const MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024;
+const MAX_ATTACHMENTS = 10;
+const ATT_FILENAME_REGEX = /^att-\d+\.sb1$/;
 
 function parseKey(keyB64) {
   if (typeof keyB64 !== 'string' || !/^[A-Za-z0-9_-]{43}=?$/.test(keyB64.trim())) {
@@ -40,6 +44,50 @@ function makeAad(guildId) {
   return Buffer.from(`signal-bridge:v1:${validateGuildId(guildId)}`, 'utf8');
 }
 
+function makeAttachmentAad(guildId) {
+  return Buffer.from(`signal-bridge:v1:att:${validateGuildId(guildId)}`, 'utf8');
+}
+
+function sanitizeFilename(name, fallback = 'attachment') {
+  if (typeof name !== 'string') return fallback;
+  const cleaned = name
+    .replace(/[\x00-\x1f\x7f/\\]/g, '_')
+    .replace(/^\.+/, '')
+    .trim()
+    .slice(0, 120);
+  return cleaned || fallback;
+}
+
+function encryptAttachment(plainBuf, keyBuf, guildId) {
+  if (!Buffer.isBuffer(plainBuf) || plainBuf.length === 0 || plainBuf.length > MAX_ATTACHMENT_BYTES) {
+    throw new Error(`Attachment size must be between 1 and ${MAX_ATTACHMENT_BYTES} bytes.`);
+  }
+  const iv = crypto.randomBytes(IV_BYTES);
+  const cipher = crypto.createCipheriv('aes-256-gcm', keyBuf, iv, { authTagLength: TAG_BYTES });
+  cipher.setAAD(makeAttachmentAad(guildId));
+  const ciphertext = Buffer.concat([cipher.update(plainBuf), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return Buffer.concat([ATTACHMENT_MAGIC, iv, ciphertext, tag]);
+}
+
+function decryptAttachment(packedBuf, keyBuf, guildId) {
+  if (!Buffer.isBuffer(packedBuf) || packedBuf.length <= ATTACHMENT_MAGIC.length + IV_BYTES + TAG_BYTES) {
+    throw new Error('Encrypted attachment too short.');
+  }
+  if (!packedBuf.subarray(0, ATTACHMENT_MAGIC.length).equals(ATTACHMENT_MAGIC)) {
+    throw new Error('Invalid encrypted attachment header.');
+  }
+  const offset = ATTACHMENT_MAGIC.length;
+  const iv = packedBuf.subarray(offset, offset + IV_BYTES);
+  const tag = packedBuf.subarray(packedBuf.length - TAG_BYTES);
+  const ciphertext = packedBuf.subarray(offset + IV_BYTES, packedBuf.length - TAG_BYTES);
+
+  const decipher = crypto.createDecipheriv('aes-256-gcm', keyBuf, iv, { authTagLength: TAG_BYTES });
+  decipher.setAAD(makeAttachmentAad(guildId));
+  decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+}
+
 function normalizePayload(input) {
   if (!input || typeof input !== 'object') {
     throw new Error('Payload must be an object.');
@@ -47,10 +95,30 @@ function normalizePayload(input) {
   const d = input.d === 'd2s' ? 'd2s' : 's2d';
   const s = typeof input.s === 'string' ? input.s.trim().slice(0, MAX_SENDER_CHARS) : '';
   const t = Number.isSafeInteger(input.t) && input.t > 0 ? input.t : Date.now();
-  if (typeof input.b !== 'string' || input.b.length === 0) {
-    throw new Error('Payload body must be a non-empty string.');
+  const b = typeof input.b === 'string' ? input.b.slice(0, MAX_BODY_CHARS) : '';
+
+  const attachments = [];
+  if (Array.isArray(input.a)) {
+    for (const rawAtt of input.a.slice(0, MAX_ATTACHMENTS)) {
+      if (!rawAtt || typeof rawAtt !== 'object' || typeof rawAtt.f !== 'string' || !ATT_FILENAME_REGEX.test(rawAtt.f)) {
+        continue;
+      }
+      const att = Object.create(null);
+      att.f = rawAtt.f;
+      att.n = sanitizeFilename(rawAtt.n);
+      att.m = typeof rawAtt.m === 'string' && rawAtt.m.trim()
+        ? rawAtt.m.trim().toLowerCase().slice(0, 100)
+        : 'application/octet-stream';
+      att.z = Number.isSafeInteger(rawAtt.z) && rawAtt.z >= 0 && rawAtt.z <= MAX_ATTACHMENT_BYTES
+        ? rawAtt.z
+        : 0;
+      attachments.push(att);
+    }
   }
-  const b = input.b.slice(0, MAX_BODY_CHARS);
+
+  if (b.length === 0 && attachments.length === 0) {
+    throw new Error('Payload body or attachments must be non-empty.');
+  }
 
   const out = Object.create(null);
   out.v = 1;
@@ -58,6 +126,10 @@ function normalizePayload(input) {
   out.s = s;
   out.t = t;
   out.b = b;
+
+  if (attachments.length > 0) {
+    out.a = attachments;
+  }
 
   if (input.q && typeof input.q === 'object' && typeof input.q.b === 'string' && input.q.b.trim()) {
     const q = Object.create(null);
@@ -158,7 +230,8 @@ function encryptChunked(payload, keyBuf, guildId) {
 
   let chunkChars = 700;
   while (chunkChars >= 120) {
-    const bodyParts = splitByCodePoints(payload.b, chunkChars);
+    const rawParts = splitByCodePoints(payload.b || '', chunkChars);
+    const bodyParts = rawParts.length > 0 ? rawParts : [''];
     if (bodyParts.length > 20) {
       throw new Error('Message too long to chunk safely into Discord messages.');
     }
@@ -168,6 +241,7 @@ function encryptChunked(payload, keyBuf, guildId) {
           ...payload,
           b: part,
           q: idx === 0 ? payload.q : undefined,
+          a: idx === 0 ? payload.a : undefined,
           p: [idx + 1, bodyParts.length],
         },
         keyBuf,
@@ -183,16 +257,22 @@ function encryptChunked(payload, keyBuf, guildId) {
 }
 
 module.exports = {
+  ATTACHMENT_MAGIC,
   DISCORD_MAX_CHARS,
   ENVELOPE_PREFIX,
   ENVELOPE_SUFFIX,
+  MAX_ATTACHMENT_BYTES,
+  MAX_ATTACHMENTS,
   SHARED_ENCRYPTION_KEY,
   SHARED_KEY_BUFFER,
+  decryptAttachment,
   decryptToken,
+  encryptAttachment,
   encryptChunked,
   encryptEnvelope,
   extractTokens,
   normalizePayload,
   parseKey,
+  sanitizeFilename,
   validateGuildId,
 };
