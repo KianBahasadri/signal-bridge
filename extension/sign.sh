@@ -67,7 +67,7 @@ export WEB_EXT_API_KEY WEB_EXT_API_SECRET
 
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
-cp manifest.json background.js content.js popup.html popup.js icon.svg "$stage/"
+cp manifest.json background.js content.js page-encrypt.js popup.html popup.js icon.svg "$stage/"
 
 echo "Submitting to Mozilla's unlisted signing queue (may sit on 'Waiting for approval...' for a few minutes)."
 echo "If it times out, Mozilla still finishes signing — download the .xpi at https://addons.mozilla.org/developers/addons"

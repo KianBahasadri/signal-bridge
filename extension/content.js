@@ -5,7 +5,6 @@
   const GUILD_PATH_REGEX = /^\/channels\/(\d{17,22})(?:\/|$)/;
   const SVG_NS = 'http://www.w3.org/2000/svg';
   const HIDDEN_STYLE_ID = 'signal-bridge-host-style';
-  const MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024;
   const SAFE_IMAGE_MIMES = new Set([
     'image/jpeg',
     'image/png',
@@ -29,10 +28,7 @@
   let lastPathname = '';
   let scanScheduled = false;
   let decryptedCount = 0;
-  let composerHost = null;
   let observer = null;
-  let bypassNextEnter = false;
-  let encryptingComposer = false;
 
   const processedMap = new WeakMap();
   const activeBlobUrls = new Set();
@@ -404,10 +400,6 @@
       node.classList.remove('sb-cipher-target', 'sb-cipher-hidden');
       processedMap.delete(node);
     }
-    if (composerHost) {
-      composerHost.remove();
-      composerHost = null;
-    }
   }
 
   async function processMessageNode(node) {
@@ -478,7 +470,6 @@
       return;
     }
 
-    ensureComposerBar();
     cleanupOrphanedCards();
 
     const nodes = document.querySelectorAll('[id^="message-content-"]');
@@ -495,276 +486,16 @@
     requestAnimationFrame(scanMessages);
   }
 
-  function insertIntoDiscordComposer(text, file = null) {
-    const textbox =
-      document.querySelector('div[role="textbox"][data-slate-editor="true"]') ||
-      document.querySelector('div[role="textbox"][contenteditable="true"]');
-    if (!textbox) return { textInserted: false, fileInserted: false };
-
-    textbox.focus();
-    let fileInserted = false;
-    try {
-      const dt = new DataTransfer();
-      if (text) dt.setData('text/plain', text);
-      if (file) dt.items.add(file);
-      const pasteEvent = new ClipboardEvent('paste', {
-        clipboardData: dt,
-        bubbles: true,
-        cancelable: true,
-      });
-      textbox.dispatchEvent(pasteEvent);
-      fileInserted = Boolean(file);
-    } catch {
-      // Fallback below.
-    }
-
-    let textInserted = text ? (textbox.textContent || '').includes('[SB1:') : true;
-    if (!textInserted && text) {
-      try {
-        const dtText = new DataTransfer();
-        dtText.setData('text/plain', text);
-        textbox.dispatchEvent(
-          new ClipboardEvent('paste', { clipboardData: dtText, bubbles: true, cancelable: true })
-        );
-        textInserted = (textbox.textContent || '').includes('[SB1:');
-      } catch {}
-    }
-
-    if (file && !fileInserted) {
-      try {
-        const dtFile = new DataTransfer();
-        dtFile.items.add(file);
-        textbox.dispatchEvent(new DragEvent('drop', { dataTransfer: dtFile, bubbles: true, cancelable: true }));
-        fileInserted = true;
-      } catch {}
-    }
-
-    return { textInserted, fileInserted };
-  }
-
-  function ensureComposerBar() {
-    if (composerHost && composerHost.isConnected) return;
-
-    const host = document.createElement('div');
-    host.setAttribute('data-sb-composer', '1');
-    const shadow = host.attachShadow({ mode: 'closed' });
-
-    const light = isLightDiscordTheme();
-    const surfaceBg = light ? '#ffffff' : '#1e1f22';
-    const surfaceFg = light ? '#1e1f22' : '#f2f3f5';
-    const inputBg = light ? '#f2f3f5' : '#2b2d31';
-    const borderCol = light ? 'rgba(0,0,0,0.18)' : 'rgba(255,255,255,0.18)';
-
-    const style = document.createElement('style');
-    style.textContent = [
-      ':host { position: fixed; right: 18px; bottom: 72px; z-index: 999999; font-family: system-ui, -apple-system, sans-serif; }',
-      `.pill { display: inline-flex; align-items: center; gap: 6px; border: 1px solid rgba(91, 146, 255, 0.55); border-radius: 999px; background: ${surfaceBg}; color: ${surfaceFg}; padding: 7px 12px; font-size: 12px; font-weight: 600; cursor: pointer; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.28); }`,
-      '.pill:hover { border-color: #5b92ff; }',
-      `.panel { width: 350px; border: 1px solid rgba(91, 146, 255, 0.55); border-radius: 10px; background: ${surfaceBg}; color: ${surfaceFg}; padding: 10px; box-shadow: 0 8px 28px rgba(0, 0, 0, 0.36); }`,
-      '.panel[hidden], .pill[hidden], [hidden] { display: none; }',
-      '.top { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; font-size: 12px; font-weight: 700; }',
-      '.close { margin-left: auto; background: none; border: none; color: inherit; opacity: 0.7; cursor: pointer; font-size: 14px; line-height: 1; padding: 2px 6px; }',
-      '.close:hover { opacity: 1; }',
-      `textarea { width: 100%; box-sizing: border-box; min-height: 64px; max-height: 180px; resize: vertical; border: 1px solid ${borderCol}; border-radius: 6px; padding: 7px 8px; background: ${inputBg}; color: ${surfaceFg}; font: 13px/1.4 system-ui, sans-serif; }`,
-      `.file-chip { display: flex; align-items: center; gap: 6px; margin-top: 6px; padding: 4px 8px; border-radius: 6px; background: ${inputBg}; font-size: 11px; }`,
-      '.file-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }',
-      '.file-clear { background: none; border: none; color: inherit; cursor: pointer; font-size: 13px; padding: 0 4px; opacity: 0.75; }',
-      '.actions { display: flex; align-items: center; gap: 6px; margin-top: 8px; flex-wrap: wrap; }',
-      '.send { border: 1px solid #3a76f0; border-radius: 6px; background: #3a76f0; color: #ffffff; padding: 5px 10px; font: 12px/1.2 system-ui, sans-serif; font-weight: 600; cursor: pointer; }',
-      `.attach { border: 1px solid ${borderCol}; border-radius: 6px; background: ${inputBg}; color: ${surfaceFg}; padding: 5px 9px; font: 12px/1.2 system-ui, sans-serif; cursor: pointer; }`,
-      '.send:disabled, .attach:disabled { opacity: 0.55; cursor: default; }',
-      '.fallback-dl { border: 1px solid #5b92ff; border-radius: 5px; background: none; color: #5b92ff; padding: 3px 8px; font: 11px/1.2 system-ui, sans-serif; cursor: pointer; }',
-      '.status { flex: 1 1 100%; font-size: 11px; opacity: 0.85; overflow-wrap: anywhere; }',
-    ].join('\n');
-    shadow.appendChild(style);
-
-    const pill = createTextEl('button', 'pill');
-    pill.type = 'button';
-    pill.appendChild(createLockSvg());
-    pill.appendChild(createTextEl('span', '', 'Attach Encrypted File'));
-
-    const panel = createTextEl('div', 'panel');
-    panel.hidden = true;
-
-    const top = createTextEl('div', 'top');
-    top.appendChild(createLockSvg());
-    top.appendChild(createTextEl('span', '', 'Encrypted Reply → Signal'));
-    const closeBtn = createTextEl('button', 'close', '×');
-    closeBtn.type = 'button';
-    closeBtn.setAttribute('aria-label', 'Minimize encrypted reply');
-    top.appendChild(closeBtn);
-    panel.appendChild(top);
-
-    const input = document.createElement('textarea');
-    input.placeholder = 'Type message to encrypt (Enter to encrypt & insert)…';
-    input.maxLength = 4000;
-    panel.appendChild(input);
-
-    const fileInput = document.createElement('input');
-    fileInput.type = 'file';
-    fileInput.hidden = true;
-    panel.appendChild(fileInput);
-
-    const fileChip = createTextEl('div', 'file-chip');
-    fileChip.hidden = true;
-    const fileNameEl = createTextEl('span', 'file-name', '');
-    const fileClearBtn = createTextEl('button', 'file-clear', '×');
-    fileClearBtn.type = 'button';
-    fileClearBtn.setAttribute('aria-label', 'Remove attachment');
-    fileChip.appendChild(fileNameEl);
-    fileChip.appendChild(fileClearBtn);
-    panel.appendChild(fileChip);
-
-    const actions = createTextEl('div', 'actions');
-    const attachBtn = createTextEl('button', 'attach', 'Attach');
-    attachBtn.type = 'button';
-    const sendBtn = createTextEl('button', 'send', 'Encrypt & Insert');
-    sendBtn.type = 'button';
-    const fallbackDlBtn = createTextEl('button', 'fallback-dl', 'Save att-0.sb1');
-    fallbackDlBtn.type = 'button';
-    fallbackDlBtn.hidden = true;
-    const status = createTextEl('div', 'status', '');
-    actions.appendChild(attachBtn);
-    actions.appendChild(sendBtn);
-    actions.appendChild(fallbackDlBtn);
-    actions.appendChild(status);
-    panel.appendChild(actions);
-
-    let selectedFile = null;
-    let lastEncryptedRaw = null;
-    let lastEncryptedName = 'att-0.sb1';
-
-    fallbackDlBtn.addEventListener('click', () => {
-      if (lastEncryptedRaw) {
-        triggerSafeDownload(lastEncryptedRaw, lastEncryptedName);
-      }
-    });
-
-    function clearSelectedFile() {
-      selectedFile = null;
-      fileInput.value = '';
-      fileChip.hidden = true;
-      fileNameEl.textContent = '';
-    }
-
-    attachBtn.addEventListener('click', () => fileInput.click());
-    fileClearBtn.addEventListener('click', clearSelectedFile);
-    fileInput.addEventListener('change', () => {
-      const f = fileInput.files && fileInput.files[0];
-      if (!f) {
-        clearSelectedFile();
-        return;
-      }
-      if (f.size <= 0 || f.size > MAX_ATTACHMENT_BYTES) {
-        clearSelectedFile();
-        status.textContent = 'File must be between 1 byte and 8 MiB.';
-        return;
-      }
-      selectedFile = f;
-      fileNameEl.textContent = `${f.name} (${formatSize(f.size)})`;
-      fileChip.hidden = false;
-      status.textContent = '';
-    });
-
-    async function handleEncrypt() {
-      const body = input.value.trim();
-      if (!body && !selectedFile) return;
-
-      sendBtn.disabled = true;
-      attachBtn.disabled = true;
-      fallbackDlBtn.hidden = true;
-      lastEncryptedRaw = null;
-      status.textContent = selectedFile ? 'Encrypting file & message…' : 'Encrypting…';
-
-      try {
-        let encryptedFile = null;
-        const attachmentsMeta = [];
-        if (selectedFile) {
-          const buf = new Uint8Array(await selectedFile.arrayBuffer());
-          const encAtt = await browser.runtime.sendMessage({
-            type: 'encrypt-attachment',
-            guildId: activeGuildId,
-            name: selectedFile.name,
-            mime: selectedFile.type || 'application/octet-stream',
-            bytes: buf,
-          });
-          if (!encAtt || !encAtt.ok || !encAtt.encryptedBytes || !encAtt.meta) {
-            status.textContent = `Error: ${encAtt?.error || 'file encryption failed'}`;
-            return;
-          }
-          const encArr = encAtt.encryptedBytes instanceof Uint8Array
-            ? encAtt.encryptedBytes
-            : new Uint8Array(encAtt.encryptedBytes);
-          lastEncryptedRaw = encArr;
-          lastEncryptedName = encAtt.meta.f;
-          encryptedFile = new File([encArr], encAtt.meta.f, { type: 'application/octet-stream' });
-          attachmentsMeta.push(encAtt.meta);
-        }
-
-        const res = await browser.runtime.sendMessage({
-          type: 'encrypt',
-          guildId: activeGuildId,
-          body,
-          attachments: attachmentsMeta,
-        });
-        if (!res || !res.ok || !Array.isArray(res.envelopes) || res.envelopes.length === 0) {
-          status.textContent = `Error: ${res?.error || 'encryption failed'}`;
-          return;
-        }
-        const combined = res.envelopes.join('\n');
-        const { textInserted } = insertIntoDiscordComposer(
-          res.envelopes.length === 1 ? combined : '',
-          encryptedFile
-        );
-        input.value = '';
-        clearSelectedFile();
-
-        if (encryptedFile) {
-          fallbackDlBtn.hidden = false;
-        }
-        if (textInserted && res.envelopes.length === 1) {
-          status.textContent = encryptedFile
-            ? 'Inserted encrypted message + att-0.sb1 (or click Save att-0.sb1 if Discord ignored the file).'
-            : 'Encrypted ciphertext inserted into Discord — press Enter to send.';
-        } else {
-          await navigator.clipboard.writeText(combined).catch(() => {});
-          status.textContent = encryptedFile
-            ? 'Copied text & attempted file paste — upload att-0.sb1 if missing.'
-            : res.envelopes.length > 1
-              ? `Copied ${res.envelopes.length} encrypted parts — paste & send in Discord.`
-              : 'Copied ciphertext — paste (Ctrl+V) & send in Discord.';
-        }
-      } catch {
-        status.textContent = 'Encryption failed.';
-      } finally {
-        sendBtn.disabled = false;
-        attachBtn.disabled = false;
-      }
-    }
-
-    pill.addEventListener('click', () => {
-      pill.hidden = true;
-      panel.hidden = false;
-      input.focus();
-    });
-
-    closeBtn.addEventListener('click', () => {
-      panel.hidden = true;
-      pill.hidden = false;
-    });
-
-    sendBtn.addEventListener('click', handleEncrypt);
-    input.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && !e.shiftKey) {
-        e.preventDefault();
-        handleEncrypt();
-      }
-    });
-
-    shadow.appendChild(pill);
-    shadow.appendChild(panel);
-    document.body.appendChild(host);
-    composerHost = host;
+  function syncPageEncryptState() {
+    if (typeof window.postMessage !== 'function') return;
+    window.postMessage(
+      {
+        __sbConfig: true,
+        enabled: Boolean(state.enabled && state.configured),
+        guildId: state.guildId || '',
+      },
+      location.origin || '*'
+    );
   }
 
   async function refreshConfig() {
@@ -774,6 +505,7 @@
     }
     activeGuildId = getCurrentGuildId();
     lastPathname = location.pathname;
+    syncPageEncryptState();
     if (!isActiveOnCurrentPage()) {
       clearAllRenderedUi();
     } else {
@@ -785,6 +517,7 @@
     if (!message || typeof message !== 'object') return undefined;
     if (message.type === 'config-changed' && message.state) {
       state = message.state;
+      syncPageEncryptState();
       clearAllRenderedUi();
       scheduleScan();
       return undefined;
@@ -799,111 +532,16 @@
     return undefined;
   });
 
-  function readSlateTextboxText(textbox) {
-    const raw = typeof textbox.innerText === 'string' ? textbox.innerText : (textbox.textContent || '');
-    return raw.replace(/\uFEFF/g, '').trim();
-  }
-
-  function replaceSlateTextboxText(textbox, text) {
-    textbox.focus();
-    try {
-      const sel = window.getSelection?.();
-      if (sel && typeof document.createRange === 'function') {
-        const range = document.createRange();
-        range.selectNodeContents(textbox);
-        sel.removeAllRanges();
-        sel.addRange(range);
-      }
-      const dt = new DataTransfer();
-      dt.setData('text/plain', text);
-      textbox.dispatchEvent(
-        new ClipboardEvent('paste', {
-          clipboardData: dt,
-          bubbles: true,
-          cancelable: true,
-        })
-      );
-    } catch {
-      return false;
+  window.addEventListener('message', (event) => {
+    if (
+      event.source === window &&
+      event.origin === (location.origin || event.origin) &&
+      event.data?.__sbReady === true
+    ) {
+      syncPageEncryptState();
     }
-    return Boolean((textbox.textContent || '').includes('[SB1:'));
-  }
-
-  async function handleChatBarKeyDown(e) {
-    if (!isActiveOnCurrentPage()) return;
-    if (bypassNextEnter) {
-      bypassNextEnter = false;
-      return;
-    }
-    if (e.key !== 'Enter' || e.shiftKey || e.ctrlKey || e.altKey || e.metaKey || e.isComposing) {
-      return;
-    }
-    const target = e.target;
-    const textbox = target && typeof target.closest === 'function'
-      ? target.closest('div[role="textbox"][data-slate-editor="true"]')
-      : null;
-    if (!textbox) return;
-    if (typeof textbox.closest === 'function' && textbox.closest('li[id^="chat-messages-"]')) {
-      return;
-    }
-    if (typeof textbox.getAttribute === 'function' && textbox.getAttribute('aria-activedescendant')) {
-      return;
-    }
-    const text = readSlateTextboxText(textbox);
-    if (!text || text.startsWith('[SB1:') || text.startsWith('/')) {
-      return;
-    }
-
-    e.preventDefault();
-    if (typeof e.stopImmediatePropagation === 'function') {
-      e.stopImmediatePropagation();
-    }
-
-    if (encryptingComposer) return;
-    encryptingComposer = true;
-    try {
-      const res = await browser.runtime.sendMessage({
-        type: 'encrypt',
-        guildId: activeGuildId,
-        body: text,
-      });
-      if (!res || !res.ok || !Array.isArray(res.envelopes) || res.envelopes.length === 0) {
-        return;
-      }
-      for (let i = 0; i < res.envelopes.length; i += 1) {
-        const ok = replaceSlateTextboxText(textbox, res.envelopes[i]);
-        await new Promise((resolve) => requestAnimationFrame(resolve));
-        if (ok && (textbox.textContent || '').includes('[SB1:')) {
-          bypassNextEnter = true;
-          try {
-            textbox.dispatchEvent(
-              new KeyboardEvent('keydown', {
-                key: 'Enter',
-                code: 'Enter',
-                keyCode: 13,
-                which: 13,
-                bubbles: true,
-                cancelable: true,
-                composed: true,
-              })
-            );
-          } finally {
-            bypassNextEnter = false;
-          }
-        }
-        if (i < res.envelopes.length - 1) {
-          await new Promise((resolve) => setTimeout(resolve, 80));
-        }
-      }
-    } catch {
-      // Leave original message intact in Discord composer on error.
-    } finally {
-      encryptingComposer = false;
-    }
-  }
-
+  });
   window.addEventListener('popstate', scheduleScan);
-  window.addEventListener('keydown', handleChatBarKeyDown, true);
 
   observer = new MutationObserver(() => {
     scheduleScan();

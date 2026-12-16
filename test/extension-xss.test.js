@@ -5,14 +5,14 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
-const { SHARED_ENCRYPTION_KEY, SHARED_KEY_BUFFER, encryptEnvelope } = require('../bridge/crypto');
+const { SHARED_ENCRYPTION_KEY, SHARED_KEY_BUFFER, decryptToken, encryptEnvelope, extractTokens } = require('../bridge/crypto');
 const extBg = require('../extension/background');
 
 const EXT_DIR = path.resolve(__dirname, '..', 'extension');
 const GUILD_ID = '123456789012345678';
 
 test('static XSS audit: extension contains zero HTML/script injection sinks', () => {
-  const files = ['background.js', 'content.js', 'popup.js', 'popup.html'];
+  const files = ['background.js', 'content.js', 'page-encrypt.js', 'popup.js', 'popup.html'];
   const forbiddenPatterns = [
     /\binnerHTML\b/,
     /\bouterHTML\b/,
@@ -405,159 +405,121 @@ test('dynamic XSS test: SVG attachment (image/svg+xml) never renders inline <img
   assert.equal(createdBlobs.length, 0, 'No inline blob created until user explicitly clicks Download');
   assert.ok(cardHost._shadow.textContent.includes('evil<script>.svg'));
   assert.ok(cardHost._shadow.textContent.includes('Download'));
+  assert.equal(
+    body.children.some((c) => c.getAttribute('data-sb-composer') === '1'),
+    false,
+    'Floating bottom-right composer must not exist'
+  );
 });
 
-test('chat-bar Enter intercepts and encrypts when enabled, and passes through plaintext when disabled', async () => {
-  const webKey = await extBg.importAesKey(SHARED_ENCRYPTION_KEY);
+test('page-encrypt.js MAIN-world interceptor encrypts Discord XHR/fetch sends when enabled and passes plaintext when disabled', async () => {
+  const { webcrypto } = require('node:crypto');
+  const TARGET_GUILD = '1582586164928319538';
+  const OTHER_GUILD = '999999999999999999';
+  const CHANNEL_ID = '1582586165817770046';
 
-  function setupChatSandbox(enabled) {
-    const keydownListeners = [];
-    const sentMessages = [];
-    const dispatched = [];
+  function setupPageSandbox(pathname) {
+    const xhrCalls = [];
+    const fetchCalls = [];
+    const msgListeners = [];
 
-    const root = new StrictFakeElement('html');
-    const head = new StrictFakeElement('head');
-    const body = new StrictFakeElement('body');
-    const textbox = new StrictFakeElement('div');
-    textbox.setAttribute('role', 'textbox');
-    textbox.setAttribute('data-slate-editor', 'true');
-    textbox.textContent = 'secret chat bar msg';
-    textbox.closest = (sel) => (sel === 'div[role="textbox"][data-slate-editor="true"]' ? textbox : null);
-    textbox.addEventListener = (type, fn) => {
-      if (type === 'keydown') keydownListeners.push(fn);
-    };
-    textbox.dispatchEvent = (ev) => {
-      dispatched.push(ev);
-      if (ev.type === 'paste' && ev.clipboardData) {
-        textbox.textContent = ev.clipboardData.getData('text/plain');
+    class FakeXHR {
+      open(method, url) {
+        this._m = method;
+        this._u = url;
       }
-      if (ev.type === 'keydown') {
-        for (const fn of winListeners) fn(ev);
+      send(body) {
+        xhrCalls.push({ method: this._m, url: this._u, body });
       }
-    };
-    body.appendChild(textbox);
-    root.appendChild(head);
-    root.appendChild(body);
+    }
 
-    const winListeners = [];
+    const fakeWindow = {
+      addEventListener(type, fn) {
+        if (type === 'message') msgListeners.push(fn);
+      },
+      postMessage() {},
+      fetch: async (input, init) => {
+        fetchCalls.push({ input, init });
+        return { ok: true, status: 200 };
+      },
+    };
+
     const sandbox = {
-      document: {
-        documentElement: root,
-        head,
-        body,
-        createElement: (tag) => new StrictFakeElement(tag),
-        createElementNS: (_ns, tag) => new StrictFakeElement(tag),
-        createRange: () => ({ selectNodeContents() {} }),
-        getElementById: () => null,
-        querySelector: () => null,
-        querySelectorAll: () => [],
-      },
-      location: { pathname: `/channels/${GUILD_ID}/555555555555555555` },
-      window: {
-        addEventListener(type, fn) {
-          if (type === 'keydown') winListeners.push(fn);
-        },
-        getSelection: () => ({ removeAllRanges() {}, addRange() {} }),
-      },
-      DataTransfer: class {
-        constructor() {
-          this.map = new Map();
-        }
-        setData(k, v) {
-          this.map.set(k, v);
-        }
-        getData(k) {
-          return this.map.get(k) || '';
-        }
-      },
-      ClipboardEvent: class {
-        constructor(type, init) {
-          this.type = type;
-          this.clipboardData = init.clipboardData;
-        }
-      },
-      KeyboardEvent: class {
-        constructor(type, init) {
-          this.type = type;
-          Object.assign(this, init);
-        }
-      },
-      requestAnimationFrame: (fn) => setTimeout(fn, 0),
-      MutationObserver: class {
-        observe() {}
-        disconnect() {}
-      },
-      browser: {
-        runtime: {
-          onMessage: { addListener() {} },
-          sendMessage: async (msg) => {
-            sentMessages.push(msg);
-            if (msg.type === 'get-public-state') {
-              return { guildId: GUILD_ID, enabled, configured: true };
-            }
-            if (msg.type === 'encrypt') {
-              const envelopes = await extBg.encryptBodyWithKey(msg.body, msg.guildId, webKey);
-              return { ok: true, envelopes };
-            }
-            return null;
-          },
-        },
-      },
+      XMLHttpRequest: FakeXHR,
+      window: fakeWindow,
+      location: { origin: 'https://discord.com', pathname },
+      URL,
+      crypto: webcrypto,
+      TextEncoder,
+      btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
+      atob: (s) => Buffer.from(s, 'base64').toString('binary'),
     };
+    sandbox.fetch = fakeWindow.fetch;
 
-    const contentSrc = fs.readFileSync(path.join(EXT_DIR, 'content.js'), 'utf8');
-    vm.runInNewContext(contentSrc, sandbox);
-    return { textbox, winListeners, sentMessages, dispatched };
+    const src = fs.readFileSync(path.join(EXT_DIR, 'page-encrypt.js'), 'utf8');
+    vm.runInNewContext(src, sandbox);
+
+    function setConfig(enabled, guildId) {
+      for (const fn of msgListeners) {
+        fn({
+          source: fakeWindow,
+          origin: 'https://discord.com',
+          data: { __sbConfig: true, enabled, guildId },
+        });
+      }
+    }
+
+    return { sandbox, xhrCalls, fetchCalls, setConfig };
   }
 
-  // 1. Enabled -> Enter is prevented, encrypted to [SB1:...], and re-dispatched as Enter
-  const on = setupChatSandbox(true);
+  // 1. Enabled on configured guild -> XHR and fetch encrypt message content
+  const active = setupPageSandbox(`/channels/${TARGET_GUILD}/${CHANNEL_ID}`);
+  active.setConfig(true, TARGET_GUILD);
+
+  const xhr = new active.sandbox.XMLHttpRequest();
+  xhr.open('POST', `/api/v9/channels/${CHANNEL_ID}/messages`);
+  xhr.send(JSON.stringify({ content: 'hello via xhr', flags: 0 }));
   await new Promise((r) => setTimeout(r, 30));
-  let prevented = false;
-  let stopped = false;
-  for (const fn of on.winListeners) {
-    await fn({
-      key: 'Enter',
-      shiftKey: false,
-      ctrlKey: false,
-      altKey: false,
-      metaKey: false,
-      isComposing: false,
-      target: on.textbox,
-      preventDefault() {
-        prevented = true;
-      },
-      stopImmediatePropagation() {
-        stopped = true;
-      },
-    });
-  }
-  assert.equal(prevented, true);
-  assert.equal(stopped, true);
-  assert.ok(on.textbox.textContent.startsWith('[SB1:'));
-  assert.ok(on.sentMessages.some((m) => m.type === 'encrypt' && m.body === 'secret chat bar msg'));
-  assert.ok(on.dispatched.some((ev) => ev.type === 'keydown' && ev.key === 'Enter'));
 
-  // 2. Disabled/Paused -> Enter passes through untouched without encrypting
-  const off = setupChatSandbox(false);
-  await new Promise((r) => setTimeout(r, 30));
-  let offPrevented = false;
-  for (const fn of off.winListeners) {
-    await fn({
-      key: 'Enter',
-      shiftKey: false,
-      ctrlKey: false,
-      altKey: false,
-      metaKey: false,
-      isComposing: false,
-      target: off.textbox,
-      preventDefault() {
-        offPrevented = true;
-      },
-      stopImmediatePropagation() {},
-    });
-  }
-  assert.equal(offPrevented, false);
-  assert.equal(off.textbox.textContent, 'secret chat bar msg');
-  assert.equal(off.sentMessages.some((m) => m.type === 'encrypt'), false);
+  assert.equal(active.xhrCalls.length, 1);
+  const xhrBody = JSON.parse(active.xhrCalls[0].body);
+  assert.ok(xhrBody.content.startsWith('[SB1:'));
+  const [xhrToken] = extractTokens(xhrBody.content);
+  assert.equal(decryptToken(xhrToken, SHARED_KEY_BUFFER, TARGET_GUILD).b, 'hello via xhr');
+
+  await active.sandbox.window.fetch(`https://discord.com/api/v9/channels/${CHANNEL_ID}/messages`, {
+    method: 'POST',
+    body: JSON.stringify({ content: 'hello via fetch' }),
+  });
+  assert.equal(active.fetchCalls.length, 1);
+  const fetchBody = JSON.parse(active.fetchCalls[0].init.body);
+  assert.ok(fetchBody.content.startsWith('[SB1:'));
+  const [fetchToken] = extractTokens(fetchBody.content);
+  assert.equal(decryptToken(fetchToken, SHARED_KEY_BUFFER, TARGET_GUILD).b, 'hello via fetch');
+
+  // Non-message endpoints pass through untouched
+  const typingXhr = new active.sandbox.XMLHttpRequest();
+  typingXhr.open('POST', `/api/v9/channels/${CHANNEL_ID}/typing`);
+  typingXhr.send(JSON.stringify({ content: 'not a message' }));
+  assert.equal(JSON.parse(active.xhrCalls[1].body).content, 'not a message');
+
+  // 2. Disabled / Paused -> both XHR and fetch pass plaintext untouched
+  active.setConfig(false, TARGET_GUILD);
+  const pausedXhr = new active.sandbox.XMLHttpRequest();
+  pausedXhr.open('POST', `/api/v9/channels/${CHANNEL_ID}/messages`);
+  pausedXhr.send(JSON.stringify({ content: 'plain when paused' }));
+  await active.sandbox.window.fetch(`/api/v9/channels/${CHANNEL_ID}/messages`, {
+    method: 'POST',
+    body: JSON.stringify({ content: 'plain fetch when paused' }),
+  });
+  assert.equal(JSON.parse(active.xhrCalls[2].body).content, 'plain when paused');
+  assert.equal(JSON.parse(active.fetchCalls[1].init.body).content, 'plain fetch when paused');
+
+  // 3. Different Discord guild -> passes plaintext untouched even when enabled
+  const other = setupPageSandbox(`/channels/${OTHER_GUILD}/${CHANNEL_ID}`);
+  other.setConfig(true, TARGET_GUILD);
+  const otherXhr = new other.sandbox.XMLHttpRequest();
+  otherXhr.open('POST', `/api/v9/channels/${CHANNEL_ID}/messages`);
+  otherXhr.send(JSON.stringify({ content: 'different server' }));
+  assert.equal(JSON.parse(other.xhrCalls[0].body).content, 'different server');
 });
