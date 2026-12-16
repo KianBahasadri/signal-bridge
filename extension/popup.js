@@ -77,6 +77,8 @@ async function refreshTabStatus() {
     if (info.active) {
       const n = Number(info.decryptedCount) || 0;
       tabStatusEl.textContent = `Active on server ${info.currentGuildId} · ${n} message${n === 1 ? '' : 's'} decrypted.`;
+    } else if (!isEnabled && info.currentGuildId && info.currentGuildId === guildInput.value.trim()) {
+      tabStatusEl.textContent = `Paused on server ${info.currentGuildId} — click Paused to re-enable.`;
     } else if (info.currentGuildId) {
       tabStatusEl.textContent = `Current Discord server (${info.currentGuildId}) does not match configured server.`;
     } else {
