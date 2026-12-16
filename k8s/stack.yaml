@@ -136,4 +136,4 @@ spec:
             claimName: signal-data
         - name: tmp
           emptyDir:
-            sizeLimit: 128Mi
+            sizeLimit: 1Gi
