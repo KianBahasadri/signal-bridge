@@ -378,6 +378,26 @@
     return host;
   }
 
+  function extractRawMessageText(node) {
+    if (!node) return '';
+    if (node.nodeType === 3) {
+      return node.nodeValue || '';
+    }
+    const list = node.childNodes && node.childNodes.length > 0 ? node.childNodes : node.children;
+    if (!list || list.length === 0) {
+      return node.textContent || '';
+    }
+    let out = '';
+    for (const child of list) {
+      out += extractRawMessageText(child);
+    }
+    const tag = String(node.tagName || '').toUpperCase();
+    if (tag === 'EM') return `_${out}_`;
+    if (tag === 'U') return `__${out}__`;
+    if (tag === 'STRONG') return `**${out}**`;
+    return out;
+  }
+
   function extractTokensFromText(text) {
     if (typeof text !== 'string' || !text.includes('[SB1:')) return [];
     const tokens = [];
@@ -422,7 +442,7 @@
   async function processMessageNode(node) {
     if (!isActiveOnCurrentPage() || !node.isConnected) return;
 
-    const rawText = node.textContent || '';
+    const rawText = extractRawMessageText(node);
     const tokens = extractTokensFromText(rawText);
     if (tokens.length === 0) return;
 

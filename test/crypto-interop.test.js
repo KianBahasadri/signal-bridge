@@ -30,6 +30,7 @@ test('bridge encrypts -> extension Web Crypto decrypts identically', async () =>
     GUILD_A
   );
 
+  assert.ok(envelope.startsWith('`[SB1:') && envelope.endsWith(']`'));
   const tokens = bridgeCrypto.extractTokens(envelope);
   assert.equal(tokens.length, 1);
 
@@ -50,6 +51,7 @@ test('extension Web Crypto encrypts -> bridge Node crypto decrypts identically',
 
   const envelopes = await extBg.encryptBodyWithKey('Reply from Discord 🔐', GUILD_A, webKey);
   assert.equal(envelopes.length, 1);
+  assert.ok(envelopes[0].startsWith('`[SB1:') && envelopes[0].endsWith(']`'));
   assert.ok(envelopes[0].length <= bridgeCrypto.DISCORD_MAX_CHARS);
 
   const [token] = bridgeCrypto.extractTokens(envelopes[0]);

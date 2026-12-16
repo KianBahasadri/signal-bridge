@@ -7,7 +7,7 @@
 - **Key:** A fixed 32-byte key (`SHARED_ENCRYPTION_KEY` / `SHARED_KEY_B64`) is intentionally hard-coded in both `bridge/crypto.js` and `extension/background.js` so Discord's servers never receive plaintext messages (the goal is keeping plaintext off Discord rather than hiding ciphertext from users of this repository/extension).
 - **Cipher:** `AES-256-GCM` with a fresh random 12-byte IV per message and a 128-bit (16-byte) authentication tag.
 - **Additional Authenticated Data (AAD):** UTF-8 bytes of `signal-bridge:v1:<DISCORD_GUILD_ID>`. Ciphertexts are cryptographically bound to the target Discord server and fail authentication if replayed into another server.
-- **Envelope:** `[SB1:<base64url(iv || ciphertext || tag)>]`.
+- **Envelope:** `` `[SB1:<base64url(iv || ciphertext || tag)>]` `` (wrapped in inline code backticks so Discord Markdown never italicizes `_` characters inside base64url).
 - **Attachment binary format:** `SB1A || iv (12B) || ciphertext || tag (16B)` (max `8 MiB` plaintext), authenticated with AAD `signal-bridge:v1:att:<DISCORD_GUILD_ID>` and uploaded to Discord as opaque `att-<idx>.sb1` (`application/octet-stream`).
 - **Plaintext JSON (v1):**
   - `v`: `1`

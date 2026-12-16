@@ -484,7 +484,7 @@ test('page-encrypt.js MAIN-world interceptor encrypts Discord XHR/fetch sends wh
 
   assert.equal(active.xhrCalls.length, 1);
   const xhrBody = JSON.parse(active.xhrCalls[0].body);
-  assert.ok(xhrBody.content.startsWith('[SB1:'));
+  assert.ok(xhrBody.content.startsWith('`[SB1:') && xhrBody.content.endsWith(']`'));
   const [xhrToken] = extractTokens(xhrBody.content);
   assert.equal(decryptToken(xhrToken, SHARED_KEY_BUFFER, TARGET_GUILD).b, 'hello via xhr');
 
@@ -494,7 +494,7 @@ test('page-encrypt.js MAIN-world interceptor encrypts Discord XHR/fetch sends wh
   });
   assert.equal(active.fetchCalls.length, 1);
   const fetchBody = JSON.parse(active.fetchCalls[0].init.body);
-  assert.ok(fetchBody.content.startsWith('[SB1:'));
+  assert.ok(fetchBody.content.startsWith('`[SB1:') && fetchBody.content.endsWith(']`'));
   const [fetchToken] = extractTokens(fetchBody.content);
   assert.equal(decryptToken(fetchToken, SHARED_KEY_BUFFER, TARGET_GUILD).b, 'hello via fetch');
 
@@ -642,7 +642,7 @@ test('page-encrypt.js encrypts 3-step native Discord Cloud Attachment uploads (P
   assert.equal(xhrCalls.length, 3);
   const msgBody = JSON.parse(xhrCalls[2].body);
   assert.equal(msgBody.attachments[0].filename, 'att-0.sb1');
-  assert.ok(msgBody.content.startsWith('[SB1:'));
+  assert.ok(msgBody.content.startsWith('`[SB1:') && msgBody.content.endsWith(']`'));
   const [token] = extractTokens(msgBody.content);
   const dec = decryptToken(token, SHARED_KEY_BUFFER, TARGET_GUILD);
   assert.equal(dec.b, '');
@@ -651,4 +651,97 @@ test('page-encrypt.js encrypts 3-step native Discord Cloud Attachment uploads (P
   assert.equal(dec.a[0].n, 'cat.png');
   assert.equal(dec.a[0].m, 'image/png');
   assert.equal(dec.a[0].z, rawCat.length);
+});
+
+test('content.js recovers underscores when Discord italicizes legacy bare [SB1:...] tokens into <em>', async () => {
+  const webKey = await extBg.importAesKey(SHARED_ENCRYPTION_KEY);
+  let envelopeWithUnderscores = '';
+  for (let i = 0; i < 200; i += 1) {
+    const candidate = encryptEnvelope(
+      { v: 1, d: 'd2s', s: '', t: 1734316322000, b: `test-${i}` },
+      SHARED_KEY_BUFFER,
+      GUILD_ID
+    );
+    const bare = candidate.slice(1, -1); // strip backticks to simulate legacy bare message
+    if (/^[^_]*_[^_]+_[^_]*$/.test(bare)) {
+      envelopeWithUnderscores = bare;
+      break;
+    }
+  }
+  assert.ok(envelopeWithUnderscores, 'Generated bare envelope with two underscores');
+
+  const first = envelopeWithUnderscores.indexOf('_');
+  const second = envelopeWithUnderscores.indexOf('_', first + 1);
+  const before = envelopeWithUnderscores.slice(0, first);
+  const middle = envelopeWithUnderscores.slice(first + 1, second);
+  const after = envelopeWithUnderscores.slice(second + 1);
+
+  const root = new StrictFakeElement('html');
+  const head = new StrictFakeElement('head');
+  const body = new StrictFakeElement('body');
+  const wrapper = new StrictFakeElement('div');
+  const msgNode = new StrictFakeElement('div');
+  msgNode.id = 'message-content-1';
+  msgNode.setAttribute('id', 'message-content-1');
+  // Simulate Discord splitting `_middle_` into <em>middle</em> (stripped underscores in textContent)
+  const t1 = { nodeType: 3, nodeValue: before, textContent: before };
+  const em = new StrictFakeElement('em');
+  em.appendChild({ nodeType: 3, nodeValue: middle, textContent: middle });
+  const t2 = { nodeType: 3, nodeValue: after, textContent: after };
+  msgNode.childNodes = [t1, em, t2];
+  msgNode._textContent = before + middle + after;
+  msgNode.children = [em];
+  Object.defineProperty(msgNode, 'textContent', {
+    get() {
+      return before + middle + after;
+    },
+  });
+
+  wrapper.appendChild(msgNode);
+  body.appendChild(wrapper);
+  root.appendChild(head);
+  root.appendChild(body);
+
+  const sandbox = {
+    document: {
+      documentElement: root,
+      head,
+      body,
+      createElement: (tag) => new StrictFakeElement(tag),
+      createElementNS: (_ns, tag) => new StrictFakeElement(tag),
+      getElementById: (id) => head.children.find((c) => c.id === id) || null,
+      querySelector: () => null,
+      querySelectorAll: (sel) => (sel === '[id^="message-content-"]' ? [msgNode] : []),
+    },
+    location: { pathname: `/channels/${GUILD_ID}/555555555555555555` },
+    window: { addEventListener() {} },
+    requestAnimationFrame: (fn) => setTimeout(fn, 0),
+    MutationObserver: class {
+      observe() {}
+      disconnect() {}
+    },
+    browser: {
+      runtime: {
+        onMessage: { addListener() {} },
+        sendMessage: async (msg) => {
+          if (msg.type === 'get-public-state') {
+            return { guildId: GUILD_ID, enabled: true, configured: true };
+          }
+          if (msg.type === 'decrypt') {
+            const payload = await extBg.decryptTokenWithKey(msg.token, msg.guildId, webKey);
+            return { ok: true, payload };
+          }
+          return null;
+        },
+      },
+    },
+  };
+
+  const src = fs.readFileSync(path.join(EXT_DIR, 'content.js'), 'utf8');
+  vm.runInNewContext(src, sandbox);
+  await new Promise((r) => setTimeout(r, 40));
+
+  const cardHost = msgNode.nextElementSibling;
+  assert.ok(cardHost && cardHost._shadow, 'Legacy italicized token must still decrypt and render');
+  assert.ok(cardHost._shadow.textContent.includes('test-'));
 });

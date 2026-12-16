@@ -162,7 +162,7 @@ function encryptEnvelope(payload, keyBuf, guildId) {
   const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
   const tag = cipher.getAuthTag();
   const token = Buffer.concat([iv, ciphertext, tag]).toString('base64url');
-  return `${ENVELOPE_PREFIX}${token}${ENVELOPE_SUFFIX}`;
+  return `\`${ENVELOPE_PREFIX}${token}${ENVELOPE_SUFFIX}\``;
 }
 
 function decryptToken(token, keyBuf, guildId) {

@@ -250,7 +250,7 @@ test('two-way router encrypts Signal->Discord, decrypts Discord->Signal, and blo
   });
   assert.equal(res1.forwarded, true);
   assert.equal(postedToDiscord.length, 1);
-  assert.ok(postedToDiscord[0].startsWith('[SB1:'));
+  assert.ok(postedToDiscord[0].startsWith('`[SB1:') && postedToDiscord[0].endsWith(']`'));
   const [token] = extractTokens(postedToDiscord[0]);
   assert.equal(decryptToken(token, keyBuf, GUILD_ID).b, 'hello from signal');
 

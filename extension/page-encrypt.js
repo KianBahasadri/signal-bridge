@@ -113,13 +113,13 @@
     const packed = new Uint8Array(IV_BYTES + cipherBytes.length);
     packed.set(iv, 0);
     packed.set(cipherBytes, IV_BYTES);
-    return `[SB1:${bytesToBase64Url(packed)}]`;
+    return `\`[SB1:${bytesToBase64Url(packed)}]\``;
   }
 
   async function encryptOutgoingContent(text, guildId, attachmentsMeta = []) {
     const trimmed = typeof text === 'string' ? text.trim() : '';
     const hasAtts = Array.isArray(attachmentsMeta) && attachmentsMeta.length > 0;
-    if ((!trimmed && !hasAtts) || trimmed.startsWith('[SB1:')) {
+    if ((!trimmed && !hasAtts) || trimmed.startsWith('[SB1:') || trimmed.startsWith('`[SB1:')) {
       return null;
     }
     const key = await getAesKey();

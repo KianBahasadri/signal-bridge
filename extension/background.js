@@ -291,7 +291,7 @@ async function encryptSingleEnvelope(payload, guildId, key) {
   const packed = new Uint8Array(IV_BYTES + cipherBytes.length);
   packed.set(iv, 0);
   packed.set(cipherBytes, IV_BYTES);
-  return `${ENVELOPE_PREFIX}${bytesToBase64Url(packed)}${ENVELOPE_SUFFIX}`;
+  return `\`${ENVELOPE_PREFIX}${bytesToBase64Url(packed)}${ENVELOPE_SUFFIX}\``;
 }
 
 function splitByCodePoints(str, maxChars) {
