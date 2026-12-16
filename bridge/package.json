@@ -1,0 +1,13 @@
+{
+  "name": "signal-bridge",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Two-way AES-256-GCM encrypted Signal-to-Discord bridge using signal-cli and Node.js built-ins.",
+  "main": "index.js",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "start": "node index.js"
+  }
+}

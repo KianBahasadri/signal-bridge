@@ -1,0 +1,74 @@
+{
+  "manifest_version": 3,
+  "name": "Signal Bridge",
+  "version": "1.0.0",
+  "description": "Decrypts and sends AES-256-GCM encrypted Signal bridge messages in a configured Discord server.",
+  "homepage_url": "https://github.com/KianBahasadri/signal-bridge",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "signal-bridge@kianbahasadri.github.io",
+      "strict_min_version": "142.0",
+      "update_url": "https://github.com/KianBahasadri/signal-bridge/releases/latest/download/updates.json",
+      "data_collection_permissions": {
+        "required": ["none"]
+      }
+    }
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'none'; base-uri 'none';"
+  },
+  "icons": {
+    "48": "icon.svg",
+    "96": "icon.svg"
+  },
+  "permissions": [
+    "storage"
+  ],
+  "host_permissions": [
+    "https://discord.com/*",
+    "https://ptb.discord.com/*",
+    "https://canary.discord.com/*",
+    "https://github.com/KianBahasadri/signal-bridge/*",
+    "https://release-assets.githubusercontent.com/*",
+    "https://objects.githubusercontent.com/*"
+  ],
+  "background": {
+    "scripts": ["background.js"]
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://discord.com/*",
+        "https://ptb.discord.com/*",
+        "https://canary.discord.com/*"
+      ],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_title": "Signal Bridge",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icon.svg",
+      "32": "icon.svg"
+    }
+  },
+  "sidebar_action": {
+    "default_title": "Signal Bridge",
+    "default_panel": "popup.html",
+    "default_icon": {
+      "16": "icon.svg",
+      "32": "icon.svg"
+    },
+    "open_at_install": false
+  },
+  "commands": {
+    "_execute_action": {
+      "suggested_key": {
+        "default": "Alt+Shift+S"
+      },
+      "description": "Open Signal Bridge settings"
+    }
+  }
+}

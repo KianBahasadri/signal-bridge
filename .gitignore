@@ -1,0 +1,5 @@
+.env
+extension/.env
+extension/web-ext-artifacts/
+web-ext-artifacts/
+node_modules/
