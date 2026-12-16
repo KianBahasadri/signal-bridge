@@ -7,6 +7,8 @@ const DISCORD_GATEWAY_URL = 'wss://gateway.discord.gg/?v=10&encoding=json';
 const INTENTS = (1 << 0) | (1 << 9) | (1 << 15); // GUILDS | GUILD_MESSAGES | MESSAGE_CONTENT
 const HTTP_TIMEOUT_MS = 10_000;
 const USER_AGENT = 'SignalBridge (https://github.com/KianBahasadri/signal-bridge, 1.0.0)';
+const EXTENSION_INSTALL_URL = 'https://github.com/KianBahasadri/signal-bridge/releases/latest';
+const DEFAULT_CHANNEL_TOPIC = `Encrypted Signal bridge — Install Firefox extension: ${EXTENSION_INSTALL_URL}`;
 
 function slugifyChannelName(name) {
   return String(name || 'tech-bros-2')
@@ -89,6 +91,32 @@ class DiscordClient {
     return res.json();
   }
 
+  async ensureChannelTopic(channel) {
+    if (!channel || !channel.id) {
+      return;
+    }
+    const current = typeof channel.topic === 'string' ? channel.topic : '';
+    if (current.includes(EXTENSION_INSTALL_URL)) {
+      return;
+    }
+    const trimmed = current.trim();
+    const suffix = `Install Firefox extension: ${EXTENSION_INSTALL_URL}`;
+    let nextTopic;
+    if (!trimmed) {
+      nextTopic = DEFAULT_CHANNEL_TOPIC;
+    } else if (trimmed.length + 1 + suffix.length <= 1024) {
+      nextTopic = `${trimmed}\n${suffix}`;
+    } else {
+      nextTopic = `${trimmed.slice(0, 1024 - suffix.length - 2).trimEnd()}\n${suffix}`;
+    }
+    try {
+      await this.apiRequest('PATCH', `/channels/${channel.id}`, { topic: nextTopic });
+      this.logger.info(`[discord] Updated channel ${channel.id} description with extension install link.`);
+    } catch (err) {
+      this.logger.warn(`[discord] Could not update channel ${channel.id} description:`, err.message);
+    }
+  }
+
   async resolveChannel() {
     if (this.configuredChannelId) {
       const channel = await this.apiRequest('GET', `/channels/${this.configuredChannelId}`);
@@ -97,6 +125,7 @@ class DiscordClient {
           `DISCORD_CHANNEL_ID ${this.configuredChannelId} does not belong to DISCORD_GUILD_ID ${this.guildId}.`
         );
       }
+      await this.ensureChannelTopic(channel);
       this.channelId = channel.id;
       return this.channelId;
     }
@@ -109,6 +138,7 @@ class DiscordClient {
       (c) => c && c.type === 0 && typeof c.name === 'string' && c.name.toLowerCase() === this.channelName
     );
     if (existing) {
+      await this.ensureChannelTopic(existing);
       this.channelId = existing.id;
       return this.channelId;
     }
@@ -116,7 +146,7 @@ class DiscordClient {
     const created = await this.apiRequest('POST', `/guilds/${this.guildId}/channels`, {
       name: this.channelName,
       type: 0,
-      topic: 'Encrypted Signal bridge channel',
+      topic: DEFAULT_CHANNEL_TOPIC,
     });
     this.channelId = created.id;
     return this.channelId;
@@ -356,5 +386,6 @@ class DiscordClient {
 
 module.exports = {
   DiscordClient,
+  EXTENSION_INSTALL_URL,
   slugifyChannelName,
 };

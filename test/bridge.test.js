@@ -6,7 +6,7 @@ const { EventEmitter } = require('node:events');
 const { PassThrough } = require('node:stream');
 const { SHARED_KEY_BUFFER, decryptToken, encryptEnvelope, extractTokens } = require('../bridge/crypto');
 const { SignalClient, extractSignalGroupMessage } = require('../bridge/signal');
-const { DiscordClient } = require('../bridge/discord');
+const { DiscordClient, EXTENSION_INSTALL_URL } = require('../bridge/discord');
 const { EchoTracker, createBridgeRouter, parseConfig } = require('../bridge/index');
 
 const GUILD_ID = '123456789012345678';
@@ -162,6 +162,55 @@ test('DiscordClient verifies guild ownership of channel and creates channel when
   assert.equal(calls.length, 2);
   assert.equal(calls[1].method, 'POST');
   assert.equal(calls[1].body.name, 'tech-bros-2');
+  assert.ok(calls[1].body.topic.includes(EXTENSION_INSTALL_URL));
+});
+
+test('DiscordClient ensures channel description includes extension install link', async () => {
+  const patchCalls = [];
+  const clientMissingTopic = new DiscordClient({
+    token: 'fake-token',
+    guildId: GUILD_ID,
+    channelId: '555555555555555555',
+    logger: { info() {}, warn() {}, error() {} },
+    fetchFn: async (_url, init) => {
+      if (init.method === 'PATCH') {
+        patchCalls.push(JSON.parse(init.body));
+        return { ok: true, status: 200, json: async () => ({ id: '555555555555555555' }) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ id: '555555555555555555', guild_id: GUILD_ID, topic: 'Tech Bros chat' }),
+      };
+    },
+  });
+  await clientMissingTopic.resolveChannel();
+  assert.equal(patchCalls.length, 1);
+  assert.ok(patchCalls[0].topic.startsWith('Tech Bros chat\n'));
+  assert.ok(patchCalls[0].topic.includes(EXTENSION_INSTALL_URL));
+
+  // Already has the link -> no PATCH
+  const skippedPatches = [];
+  const clientAlreadySet = new DiscordClient({
+    token: 'fake-token',
+    guildId: GUILD_ID,
+    channelId: '555555555555555555',
+    logger: { info() {}, warn() {}, error() {} },
+    fetchFn: async (_url, init) => {
+      if (init.method === 'PATCH') skippedPatches.push(init);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          id: '555555555555555555',
+          guild_id: GUILD_ID,
+          topic: `Encrypted bridge: ${EXTENSION_INSTALL_URL}`,
+        }),
+      };
+    },
+  });
+  await clientAlreadySet.resolveChannel();
+  assert.equal(skippedPatches.length, 0);
 });
 
 test('parseConfig uses hard-coded shared key without BRIDGE_ENCRYPTION_KEY', () => {

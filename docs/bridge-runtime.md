@@ -13,7 +13,7 @@ The bridge lives under `bridge/` and runs on Node.js 22+ using only built-in mod
 
 ## Message Flow
 
-- **Channel resolution:** On startup, `DiscordClient.resolveChannel()` either verifies `DISCORD_CHANNEL_ID` belongs to `DISCORD_GUILD_ID` (failing fast on mismatch) or finds/creates the text channel named `DISCORD_CHANNEL_NAME` (default `tech-bros-2`) inside `DISCORD_GUILD_ID`.
+- **Channel resolution:** On startup, `DiscordClient.resolveChannel()` either verifies `DISCORD_CHANNEL_ID` belongs to `DISCORD_GUILD_ID` (failing fast on mismatch) or finds/creates the text channel named `DISCORD_CHANNEL_NAME` (default `tech-bros-2`) inside `DISCORD_GUILD_ID`, and ensures the channel description (`topic`) contains `https://github.com/KianBahasadri/signal-bridge/releases/latest`.
 - **Signal → Discord:** `extractSignalGroupMessage()` handles both incoming `envelope.dataMessage` messages and `envelope.syncMessage.sentMessage` messages sent from your own Signal phone to the target group, including reply quotes. Messages are encrypted into one or more `[SB1:...]` envelopes and posted with `allowed_mentions: { parse: [] }`.
 - **Discord → Signal:** `DiscordClient` forwards non-bot `MESSAGE_CREATE` events from the resolved channel in `DISCORD_GUILD_ID`. If `DISCORD_ALLOWED_USER_IDS` is set, messages from other users are dropped. By default (`ALLOW_PLAINTEXT_DISCORD_TO_SIGNAL=false`), only `[SB1:...]` messages that decrypt cleanly with the configured key and guild AAD are sent to the Signal group.
 - **Echo loop prevention:** `EchoTracker` records the Signal timestamp and body returned by `signal-cli`'s `send` RPC for 120 seconds. When Signal sends back the matching `syncMessage.sentMessage` echo, the bridge drops it instead of re-posting it to Discord.
