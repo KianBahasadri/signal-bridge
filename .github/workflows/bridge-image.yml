@@ -28,6 +28,10 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Lowercase owner
+        id: meta
+        run: echo "owner=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"
+
       - uses: docker/build-push-action@v6
         with:
           context: ./bridge
@@ -35,5 +39,7 @@ jobs:
           platforms: linux/amd64
           push: true
           tags: |
-            ghcr.io/${{ github.repository_owner }}/signal-bridge:latest
-            ghcr.io/${{ github.repository_owner }}/signal-bridge:${{ github.sha }}
+            ghcr.io/${{ steps.meta.outputs.owner }}/signal-bridge:latest
+            ghcr.io/${{ steps.meta.outputs.owner }}/signal-bridge:${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
