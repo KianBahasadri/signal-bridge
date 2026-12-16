@@ -31,6 +31,8 @@
   let decryptedCount = 0;
   let composerHost = null;
   let observer = null;
+  let bypassNextEnter = false;
+  let encryptingComposer = false;
 
   const processedMap = new WeakMap();
   const activeBlobUrls = new Set();
@@ -579,7 +581,7 @@
     const pill = createTextEl('button', 'pill');
     pill.type = 'button';
     pill.appendChild(createLockSvg());
-    pill.appendChild(createTextEl('span', '', 'Encrypted Signal Reply'));
+    pill.appendChild(createTextEl('span', '', 'Attach Encrypted File'));
 
     const panel = createTextEl('div', 'panel');
     panel.hidden = true;
@@ -797,7 +799,111 @@
     return undefined;
   });
 
+  function readSlateTextboxText(textbox) {
+    const raw = typeof textbox.innerText === 'string' ? textbox.innerText : (textbox.textContent || '');
+    return raw.replace(/\uFEFF/g, '').trim();
+  }
+
+  function replaceSlateTextboxText(textbox, text) {
+    textbox.focus();
+    try {
+      const sel = window.getSelection?.();
+      if (sel && typeof document.createRange === 'function') {
+        const range = document.createRange();
+        range.selectNodeContents(textbox);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+      const dt = new DataTransfer();
+      dt.setData('text/plain', text);
+      textbox.dispatchEvent(
+        new ClipboardEvent('paste', {
+          clipboardData: dt,
+          bubbles: true,
+          cancelable: true,
+        })
+      );
+    } catch {
+      return false;
+    }
+    return Boolean((textbox.textContent || '').includes('[SB1:'));
+  }
+
+  async function handleChatBarKeyDown(e) {
+    if (!isActiveOnCurrentPage()) return;
+    if (bypassNextEnter) {
+      bypassNextEnter = false;
+      return;
+    }
+    if (e.key !== 'Enter' || e.shiftKey || e.ctrlKey || e.altKey || e.metaKey || e.isComposing) {
+      return;
+    }
+    const target = e.target;
+    const textbox = target && typeof target.closest === 'function'
+      ? target.closest('div[role="textbox"][data-slate-editor="true"]')
+      : null;
+    if (!textbox) return;
+    if (typeof textbox.closest === 'function' && textbox.closest('li[id^="chat-messages-"]')) {
+      return;
+    }
+    if (typeof textbox.getAttribute === 'function' && textbox.getAttribute('aria-activedescendant')) {
+      return;
+    }
+    const text = readSlateTextboxText(textbox);
+    if (!text || text.startsWith('[SB1:') || text.startsWith('/')) {
+      return;
+    }
+
+    e.preventDefault();
+    if (typeof e.stopImmediatePropagation === 'function') {
+      e.stopImmediatePropagation();
+    }
+
+    if (encryptingComposer) return;
+    encryptingComposer = true;
+    try {
+      const res = await browser.runtime.sendMessage({
+        type: 'encrypt',
+        guildId: activeGuildId,
+        body: text,
+      });
+      if (!res || !res.ok || !Array.isArray(res.envelopes) || res.envelopes.length === 0) {
+        return;
+      }
+      for (let i = 0; i < res.envelopes.length; i += 1) {
+        const ok = replaceSlateTextboxText(textbox, res.envelopes[i]);
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+        if (ok && (textbox.textContent || '').includes('[SB1:')) {
+          bypassNextEnter = true;
+          try {
+            textbox.dispatchEvent(
+              new KeyboardEvent('keydown', {
+                key: 'Enter',
+                code: 'Enter',
+                keyCode: 13,
+                which: 13,
+                bubbles: true,
+                cancelable: true,
+                composed: true,
+              })
+            );
+          } finally {
+            bypassNextEnter = false;
+          }
+        }
+        if (i < res.envelopes.length - 1) {
+          await new Promise((resolve) => setTimeout(resolve, 80));
+        }
+      }
+    } catch {
+      // Leave original message intact in Discord composer on error.
+    } finally {
+      encryptingComposer = false;
+    }
+  }
+
   window.addEventListener('popstate', scheduleScan);
+  window.addEventListener('keydown', handleChatBarKeyDown, true);
 
   observer = new MutationObserver(() => {
     scheduleScan();

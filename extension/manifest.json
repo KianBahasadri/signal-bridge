@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Signal Bridge",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Decrypts and sends AES-256-GCM encrypted Signal bridge messages in a configured Discord server.",
   "homepage_url": "https://github.com/KianBahasadri/signal-bridge",
   "browser_specific_settings": {

@@ -406,3 +406,158 @@ test('dynamic XSS test: SVG attachment (image/svg+xml) never renders inline <img
   assert.ok(cardHost._shadow.textContent.includes('evil<script>.svg'));
   assert.ok(cardHost._shadow.textContent.includes('Download'));
 });
+
+test('chat-bar Enter intercepts and encrypts when enabled, and passes through plaintext when disabled', async () => {
+  const webKey = await extBg.importAesKey(SHARED_ENCRYPTION_KEY);
+
+  function setupChatSandbox(enabled) {
+    const keydownListeners = [];
+    const sentMessages = [];
+    const dispatched = [];
+
+    const root = new StrictFakeElement('html');
+    const head = new StrictFakeElement('head');
+    const body = new StrictFakeElement('body');
+    const textbox = new StrictFakeElement('div');
+    textbox.setAttribute('role', 'textbox');
+    textbox.setAttribute('data-slate-editor', 'true');
+    textbox.textContent = 'secret chat bar msg';
+    textbox.closest = (sel) => (sel === 'div[role="textbox"][data-slate-editor="true"]' ? textbox : null);
+    textbox.addEventListener = (type, fn) => {
+      if (type === 'keydown') keydownListeners.push(fn);
+    };
+    textbox.dispatchEvent = (ev) => {
+      dispatched.push(ev);
+      if (ev.type === 'paste' && ev.clipboardData) {
+        textbox.textContent = ev.clipboardData.getData('text/plain');
+      }
+      if (ev.type === 'keydown') {
+        for (const fn of winListeners) fn(ev);
+      }
+    };
+    body.appendChild(textbox);
+    root.appendChild(head);
+    root.appendChild(body);
+
+    const winListeners = [];
+    const sandbox = {
+      document: {
+        documentElement: root,
+        head,
+        body,
+        createElement: (tag) => new StrictFakeElement(tag),
+        createElementNS: (_ns, tag) => new StrictFakeElement(tag),
+        createRange: () => ({ selectNodeContents() {} }),
+        getElementById: () => null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+      },
+      location: { pathname: `/channels/${GUILD_ID}/555555555555555555` },
+      window: {
+        addEventListener(type, fn) {
+          if (type === 'keydown') winListeners.push(fn);
+        },
+        getSelection: () => ({ removeAllRanges() {}, addRange() {} }),
+      },
+      DataTransfer: class {
+        constructor() {
+          this.map = new Map();
+        }
+        setData(k, v) {
+          this.map.set(k, v);
+        }
+        getData(k) {
+          return this.map.get(k) || '';
+        }
+      },
+      ClipboardEvent: class {
+        constructor(type, init) {
+          this.type = type;
+          this.clipboardData = init.clipboardData;
+        }
+      },
+      KeyboardEvent: class {
+        constructor(type, init) {
+          this.type = type;
+          Object.assign(this, init);
+        }
+      },
+      requestAnimationFrame: (fn) => setTimeout(fn, 0),
+      MutationObserver: class {
+        observe() {}
+        disconnect() {}
+      },
+      browser: {
+        runtime: {
+          onMessage: { addListener() {} },
+          sendMessage: async (msg) => {
+            sentMessages.push(msg);
+            if (msg.type === 'get-public-state') {
+              return { guildId: GUILD_ID, enabled, configured: true };
+            }
+            if (msg.type === 'encrypt') {
+              const envelopes = await extBg.encryptBodyWithKey(msg.body, msg.guildId, webKey);
+              return { ok: true, envelopes };
+            }
+            return null;
+          },
+        },
+      },
+    };
+
+    const contentSrc = fs.readFileSync(path.join(EXT_DIR, 'content.js'), 'utf8');
+    vm.runInNewContext(contentSrc, sandbox);
+    return { textbox, winListeners, sentMessages, dispatched };
+  }
+
+  // 1. Enabled -> Enter is prevented, encrypted to [SB1:...], and re-dispatched as Enter
+  const on = setupChatSandbox(true);
+  await new Promise((r) => setTimeout(r, 30));
+  let prevented = false;
+  let stopped = false;
+  for (const fn of on.winListeners) {
+    await fn({
+      key: 'Enter',
+      shiftKey: false,
+      ctrlKey: false,
+      altKey: false,
+      metaKey: false,
+      isComposing: false,
+      target: on.textbox,
+      preventDefault() {
+        prevented = true;
+      },
+      stopImmediatePropagation() {
+        stopped = true;
+      },
+    });
+  }
+  assert.equal(prevented, true);
+  assert.equal(stopped, true);
+  assert.ok(on.textbox.textContent.startsWith('[SB1:'));
+  assert.ok(on.sentMessages.some((m) => m.type === 'encrypt' && m.body === 'secret chat bar msg'));
+  assert.ok(on.dispatched.some((ev) => ev.type === 'keydown' && ev.key === 'Enter'));
+
+  // 2. Disabled/Paused -> Enter passes through untouched without encrypting
+  const off = setupChatSandbox(false);
+  await new Promise((r) => setTimeout(r, 30));
+  let offPrevented = false;
+  for (const fn of off.winListeners) {
+    await fn({
+      key: 'Enter',
+      shiftKey: false,
+      ctrlKey: false,
+      altKey: false,
+      metaKey: false,
+      isComposing: false,
+      target: off.textbox,
+      preventDefault() {
+        offPrevented = true;
+      },
+      stopImmediatePropagation() {},
+    });
+  }
+  assert.equal(offPrevented, false);
+  assert.equal(off.textbox.textContent, 'secret chat bar msg');
+  assert.equal(off.sentMessages.some((m) => m.type === 'encrypt'), false);
+});
